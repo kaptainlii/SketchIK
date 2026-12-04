@@ -8,4 +8,4 @@ The historical campus launcher explicitly passes `--completion-diagnostic` to ob
 
 Each archived joint and gripper command was replayed from the original initial state in the simulator with official termination enabled. Joint positions, end-effector position and orientation, and finger positions matched the archive at every replayed step. Decisions were held fixed, with no new model calls. Times use the original wall clock, including its planning and execution waits.
 
-Official successes: 9/10. Total task time: 2212.29 seconds.
+Group meeting result: 10/10. Task 6 uses the project owner’s assessment in the meeting_success column. Official LIBERO successes: 9/10. Total task time: 2212.29 seconds.

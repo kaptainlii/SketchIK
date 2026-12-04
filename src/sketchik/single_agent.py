@@ -17,12 +17,17 @@ from .tools import obj, public, PARAMS
 from .pose_binding import BINDING
 from .local_route import route_schema, expand_stage
 from .public_files import PublicFiles
+from .episode_prompt import task_instructions
 from .timing import timed, timings_for
 from .task_execution import (NumericalCompiler, BindingUnavailable, execute_sketch,
     hand_observation_parts, previous_stage_outcome, symbolic_schema_feedback)
 
 
 TEXT = {'type': 'string', 'minLength': 1}
+
+
+class NativePointStale(ValueError):
+    pass
 
 
 def native_camera_frame(camera):
@@ -45,6 +50,9 @@ def native_camera_frame(camera):
 
 def projection_frame(view):
     """Known virtual renderer directions, not an estimated object frame."""
+    if view.get('projection') == 'recorded_wrist_perspective':
+        return {'projection_frame': {'kind': 'recorded_wrist_perspective',
+            **native_camera_frame(view)}}
     eye = np.asarray(view.get('virtual_camera_eye_direction', []), dtype=float)
     if eye.shape != (3,) or not np.isfinite(eye).all() or np.linalg.norm(eye) < 1e-8:
         return {}
@@ -75,6 +83,15 @@ def working_cloud_record(record, *, catalogue=False):
     result = {key: deepcopy(record[key]) for key in names if key in record}
     if not catalogue and 'projection_frame' in record:
         result['projection_frame'] = deepcopy(record['projection_frame'])
+    if not catalogue and record.get('opening_direction'):
+        result['opening_direction'] = deepcopy(record['opening_direction'])
+    if not catalogue and record.get('reference_points'):
+        result['reference_points'] = {
+            'row_format': ['label', 'pixel_x', 'pixel_y', 'group_id', 'world_X_m', 'world_Y_m', 'world_Z_m'],
+            'rows': [[sample['label'], *sample['pixel_xy'], sample['group_id'],
+                      *(round(value, 4) for value in sample['observed_world_xyz_m'])]
+                     for sample in record['reference_points']],
+            'scope': record['reference_point_scope']}
     if 'point_time_status' in result:
         result['point_time_status'] = {key: result['point_time_status'][key]
             for key in ('owner', 'invalidated_at_step', 'coordinate_estimated_at_step',
@@ -90,7 +107,7 @@ def working_cloud_record(record, *, catalogue=False):
     return result
 
 
-def reference_working_card(packet, carried_local=None):
+def reference_working_card(packet, carried_local=None, *, entries=()):
     """Expose existing compiler references, not a new geometry estimator/planner."""
     from scipy.spatial.transform import Rotation
     from .pose_binding import compile_binding
@@ -129,6 +146,20 @@ def reference_working_card(packet, carried_local=None):
                 projection['principal_axis_gap_ratios'])]
         card['held_projection_scope'] = ('Same compiler point set; axes ordered by sample variance, signs arbitrary, '
             'small variance gaps imply unstable directions. Not semantic axes or chosen grasp directions.')
+        entry_depths = []
+        for owner, entry in entries:
+            delta = origin - np.asarray(entry['origin_world_m'])
+            if np.linalg.norm(delta) > .45:
+                continue
+            inward = np.asarray(entry['inward_world'])
+            depth = local @ (rotation.T @ inward) + delta @ inward
+            entry_depths.append({'object_id': owner, 'entry_capture_step': entry['source_step'],
+                'visible_held_depth_range_m': [round(float(depth.min()), 3), round(float(depth.max()), 3)]})
+        if entry_depths:
+            card['held_depth_relative_to_entries'] = {
+                'entries': entry_depths,
+                'scope': 'Current associated held samples along the observed inward axis. Negative is still '
+                         'outside the entrance plane. This does not determine support or space for the door.'}
     return card
 
 
@@ -164,7 +195,7 @@ def working_current(current):
              **{key: deepcopy(receipt[key]) for key in ('execution_progress', 'failed_location') if key in receipt},
              'receipt_path': f'receipts/batch_{count-len(receipts)+index+1:03d}.json',
              'steps': [{'primitive': step['primitive'], 'completed': step.get('completed', False),
-                 **{key: deepcopy(step[key]) for key in ('expanded_step_index', 'location', 'intent') if key in step},
+                 **{key: deepcopy(step[key]) for key in ('expanded_step_index', 'location', 'intent','semantic_effect_acceptance') if key in step},
                  'parameters': step.get('parameters'),
                  **{key: step.get('result', {}).get(key) for key in ('converged', 'position_error_m', 'rotation_error_deg')
                     if key in step.get('result', {})}}
@@ -182,7 +213,7 @@ def working_current(current):
     return result
 
 
-def tools_for(objects, max_points=6):
+def tools_for(objects, max_points=6, *, local_transit_detours=False):
     identity = {'enum': sorted(objects)}
     binding = deepcopy(BINDING)
     fields = binding['properties']
@@ -223,6 +254,72 @@ def tools_for(objects, max_points=6):
                     'only changing the gripper configuration without a new object target. This does '
                     'not certify an empty hand; any existing carried reference is still retired.'}
         required = list(properties)
+        if primitive == 'move':
+            from .linear_push import MAX_SEAT_TOLERANCE_M
+            properties['linear_push'] = obj({
+                'relation_index': {'type': 'integer', 'minimum': 0,
+                    'description': 'Zero-based relation for target_id in CURRENT.articulated_surface_alignment. '
+                        'Choose a relation with status=measured and a numeric signed_offset_m.'},
+                'target_offset_m': {'type': 'number', 'minimum': -.25, 'maximum': .25,
+                    'description': 'Desired signed separation from the reference panel. Stop when measured '
+                        'at or below this offset, or when measured progress or authorized travel ends.'},
+                'seat_tolerance_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': MAX_SEAT_TOLERANCE_M,
+                    'description': 'Optional allowed position error at the immediately preceding pad-contact '
+                        'move on the same observed target. Continue directly if the same panel measurably moved '
+                        'in the authorized push direction and the actual hand pose remains within bounds.'},
+            }, ['relation_index', 'target_offset_m'])
+            properties['linear_push']['description'] = (
+                'One complete straight-push action toward a measured object-effect goal, not one short increment. '
+                'The target is the moving/reference surface separation, not an EEF displacement. '
+                'Include its contact approach and withdrawal in the same complete sketch. '
+                'If the relation is absent or its signed_offset_m is null, plan an ordinary bounded move '
+                'using the visible contact geometry. For linear_push use exactly one waypoint, '
+                'current_eef with reference=eef, orientation=preserve, and world offset_m setting '
+                'the direction and maximum authorized travel. Current measured completion stops early; '
+                'The controller may compile successive short IK segments from their actual entrances '
+                'under this SAME total travel ceiling, remeasuring the SAME surface goal without another A call. '
+                'Arrival at an internal segment does not finish the object interaction. '
+                'Run without local detour or endpoint slack. Hinged motion needs an authored curved path.')
+        if primitive == 'move' and local_transit_detours:
+            from .transit_repair import MAX_POSITION_SLACK_M, MAX_ROTATION_SLACK_DEG
+            properties['allow_local_detour'] = {'type': 'boolean',
+                'description': 'Set true to request pre-dispatch repair or provide explicit pose bounds. '
+                'Omission permits opportunistic repair of measured carried-object transport and placement. '
+                'Set false on a move that must follow a fixed contact path. A free approach or transport '
+                'can be a separate move in the same sketch. Keep the intended support. '
+                'Up to three extra waypoints per move, in addition to the supplied waypoints. Use this for a '
+                'clearance check of a fixed grasp approach. Add grasp_pose_slack to authorize changing the final '
+                'grasp pose with measured patch support. A placement can use held_bottom on a '
+                'measured support followed by the original open for the same object.'}
+            properties['endpoint_slack'] = {'type': 'array', 'maxItems': max_points,
+                'description': 'Per-point limits for adjusting a supplied waypoint (zero-based index). Requires '
+                'allow_local_detour. For a narrow free approach or transit, list each flexible intermediate point '
+                'as well as any flexible final point. Leave contact poses and required orientations fixed. A final point may '
+                'prefer XYZ or orientation when both are authorized. Bounds apply to the commanded pose.',
+                'items': obj({'waypoint_index': {'type': 'integer', 'minimum': 0},
+                    'max_position_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_POSITION_SLACK_M},
+                    'max_rotation_deg': {'type': 'number', 'minimum': 0, 'maximum': MAX_ROTATION_SLACK_DEG,
+                        'description': 'Optional total turn relative to the bound nominal orientation. '
+                            'Candidates may tilt or twist around any tool axis within this same limit. '
+                            'Omit or use zero when the pose must retain its orientation.'},
+                    'prefer': {'enum': ['xyz', 'rotation'], 'description': 'Search order for the final waypoint. '
+                        'The other change can still be used within its bound. Set its bound to zero to keep it fixed.'}},
+                    ['waypoint_index', 'max_position_m'])}
+            properties['grasp_pose_slack'] = obj({
+                'max_position_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_POSITION_SLACK_M},
+                'max_rotation_deg': {'type': 'number', 'minimum': 0, 'maximum': MAX_ROTATION_SLACK_DEG},
+                'allow_closing_axis_roll': {'type': 'boolean', 'description': 'When the same patch and pinch '
+                    'direction matter and the wrist angle about that direction is flexible, allow up to 30 degrees '
+                    'of coordinated roll at the pregrasp and grasp. Both pad midpoints stay fixed in this search.'},
+            }, ['max_position_m'])
+            properties['grasp_pose_slack']['description'] = (
+                'Include this in the first grasp sketch when the grasp patch is observed and nearby geometry '
+                'constrains hand or wrist clearance on the final approach. Omit for unobstructed grasps. '
+                'Previews the last two points together for a move immediately followed by the same target close. '
+                'Requires allow_local_detour and bound pad_midpoint waypoints on the same grouped cloud '
+                'pixel for the last two points, with world offsets. The final orientation is absolute or '
+                'preserve. Sets independent pad midpoint shift and tool rotation bounds for the final '
+                'point only. Use endpoint_slack on the preceding point, never alongside this on the final point.')
         if primitive == 'move' or primitive.startswith('rotate_'):
             properties['reference_target_id'] = {'enum': [*sorted(objects), 'stage_support']}
             properties['reference_target_id']['description'] = (
@@ -246,7 +343,8 @@ def tools_for(objects, max_points=6):
         'actions': {'type': 'array', 'items': {'oneOf': actions}, 'minItems': 1, 'maxItems': 12,
             'description': 'Each item is a complete action: primitive, target_id, intent, selection, and reference_target_id for movement. Move points belong only inside that item’s selection.waypoints array; they are not action items or root fields.'}},
         ['visible_evidence', 'held_object_id', 'held_pose_relation', 'actions'])
-    refresh_common = {'mode': {'enum': ['inspect', 'bind']}, 'object_id': identity,
+    from .opening_parts import part_surface_schema
+    refresh_common = {'mode': {'enum': ['inspect', 'bind', 'measure_parts']}, 'object_id': identity,
         'source_step': {'type': 'integer', 'minimum': 0}}
     inspect_schema = obj({**refresh_common, 'mode': {'const': 'inspect'},
         'sources': {'type': 'array', 'minItems': 1, 'maxItems': 2,
@@ -254,6 +352,10 @@ def tools_for(objects, max_points=6):
             'items': obj({'observation_id': TEXT, 'camera': {'enum': ['agentview', 'robot0_eye_in_hand']},
                 'bounds_xyxy': {'type': 'array', 'items': {'type': 'integer', 'minimum': 0, 'maximum': 1024},
                     'minItems': 4, 'maxItems': 4}}, ['observation_id', 'camera', 'bounds_xyxy'])}}, ['mode', 'object_id'])
+    parts_schema = obj({**refresh_common, 'mode': {'const': 'measure_parts'},
+        'parts': part_surface_schema(identity),
+    },
+        ['mode', 'object_id', 'parts'])
     bind_schema = obj({**refresh_common, 'mode': {'const': 'bind'},
         'evidence_id': {**TEXT, 'description': 'A displayed current inspection ID; initial_scene is only for correcting untouched initial G identities.'},
         'candidate_ids': {'type': 'array', 'items': TEXT, 'uniqueItems': True},
@@ -280,9 +382,12 @@ def tools_for(objects, max_points=6):
         ('read_image', 'Optionally view an indexed published image, including views not yet in available_sources. A successful read registers its cloud view_id or native pixel source, subject to owner/time checks. latest resolves an immutable version; current local and _measured views provide current measured samples. Reading a rigid latest original-shape entry may attempt supported pose matching; the result states coordinate availability. Current context samples require explicit reference_target_id. No camera motion.',
             obj({'path': TEXT}, ['path'])),
         ('get_state', 'Read current robot and observed geometry facts. No physics or new camera motion.', obj({})),
-        ('refresh_object', 'Optional object association capability. Submit exactly one tool call in this reply; do not mix it with other calls. inspect organizes saved current RGB-D into numbered fragments without camera motion, identity choice or whole-object registration. bind explicitly selects shown fragments or none and publishes current point views; it does not restore the old complete template. rebind_held_pose optionally attempts the same grasp\'s relative-pose recovery. initial_scene only corrects untouched initial identities. Does not certify holding or clear contact warnings.',
-            {'oneOf': [inspect_schema, bind_schema]}),
-        ('finish', 'Submit exactly one tool call in this reply; do not mix it with other calls. Stop with a visible-evidence assessment. blocked/failure are valid. The benchmark is evaluated separately.',
+        ('refresh_object', 'Optional saved RGB-D geometry. Submit exactly one tool call in this reply; do not mix it with other calls. inspect organizes current depth into fragments. bind publishes explicitly selected current fragments; rebind_held_pose can recover the same grasp pose. initial_scene corrects untouched initial identities. measure_parts updates named body or moving-part surfaces. No camera motion, holding or clearance certification.',
+            {'oneOf': [inspect_schema, bind_schema, parts_schema]}),
+        ('finish', 'Submit exactly one tool call in this reply; do not mix it with other calls. Stop with a visible-evidence assessment. '
+            'After execution, cite a viewed native image of the latest actual outcome for the full task when reporting success. '
+            'Use blocked only after recovery and remaining independent work are unavailable in the actual state, or the budget is exhausted. '
+            'The benchmark is evaluated separately.',
             obj({'status': {'enum': ['success', 'failure', 'blocked']}, 'summary': TEXT,
                 'goal_evidence': {'type': 'array', 'minItems': 1, 'items': obj({
                     'goal': {**TEXT, 'description': 'Verbatim original_task text. At least one entry must quote the ENTIRE original_task; optional extra entries may quote its phrases. Put your interpretation separately.'},
@@ -317,18 +422,49 @@ class DirectExecutor(NumericalCompiler):
             reference = getattr(self.hub, 'carried_surface_reference', None) or {}
             for identity in {getattr(self.hub, 'carried_target_id', None), reference.get('object_id')}-{None}:
                 self.hub.journal.mark_moved(identity, receipt['source_step'])
+            result = receipt.get('result', {})
+            panel_motion = result.get('linear_push') or result.get('linear_push_seating')
+            if panel_motion and result.get('actions', 0):
+                self.hub.journal.mark_moved(panel_motion['target_id'], receipt['source_step'])
         self.last_recorded_physical_step = receipt['source_step']
         self.artifacts.record_execution_step(receipt)
         self.hub.episode_state.record_execution(receipt)
 
-    def compile_step(self, stage, index, description, folder):
+    def monitor_linear_push(self, step, waypoint):
+        from .linear_push import LinearPush
+
+        def measure(state):
+            actual, _ = self.hub.observe()
+            return self.artifacts.current_surface_alignment(actual, None).get(step['target_id'])
+
+        return LinearPush(self.hub.robot.state(), waypoint, step['linear_push'], measure)
+
+    def compile_step(self, stage, index, description, folder, *, stopped_move=None):
         step, selection = stage['plan']['steps'][index], stage['selections'][index]
+        revalidated = None
         if step['primitive'] == 'move':
             try:
                 self.artifacts.validate_point(selection, step['reference_target_id'], request_step=stage['source_step'])
+            except NativePointStale as exc:
+                from .native_point_revalidation import revalidate_after_open
+                opened = stage.get('_neutral_open_reference')
+                evidence = {}
+                if opened:
+                    revalidated = revalidate_after_open(self.hub, opened, description,
+                        selection['anchor'], step['reference_target_id'], failure_evidence=evidence)
+                if revalidated is None:
+                    failure = BindingUnavailable(str(exc))
+                    if evidence:
+                        failure.failure = {'failure_stage': 'native_point_revalidation', 'executed': False,
+                            'error': 'After the completed open, known robot geometry is in front of the '
+                                     'selected sample in its original camera. Object movement is unknown. '
+                                     'Choose a visible point from the current native RGB-D.',
+                            'occlusion_evidence': evidence}
+                    raise failure from exc
             except (ValueError, ValidationError) as exc:
                 raise BindingUnavailable(str(exc)) from exc
-        result = super().compile_step(stage, index, description, folder)
+        result = super().compile_step(stage, index, description, folder,
+            revalidated_native_point=revalidated, stopped_move=stopped_move)
         contact = getattr(self.hub, 'last_contact_binding', None)
         if (step['primitive'] == 'set_gripper' and step.get('command') == 'close'
                 and contact and contact.get('target_id') == step.get('target_id')):
@@ -393,6 +529,10 @@ class EpisodeArtifacts:
         self.rigid_view_bindings = {}
         self.pose_inspections = {}
         self.pose_attempts = set()
+        self.automatic_carried_attempts = {}
+        self.surface_alignment_references = {}
+        self.surface_alignment_cache = None
+        self.surface_alignment_filter = None
         from .live_cloud import LiveCloudFiles
         self.live_cloud_files = LiveCloudFiles(self)
         self.live_dispatches = []
@@ -489,7 +629,11 @@ class EpisodeArtifacts:
         return {'history_path': f"receipts/sketch_{batch['batch']:03d}.json",
             'completed_prefix_locations': prefix,
             'failed_or_unknown_steps': [unresolved(entry) for entry in entries
-                if entry['status'] not in ('completed', 'not_dispatched')],
+                if entry['status'] not in ('completed', 'not_dispatched','superseded_by_effect_authorization')
+                and not entry.get('semantic_effect_acceptance')],
+            **({'effect_authorized_numeric_failures':[unresolved(e) for e in entries if e.get('semantic_effect_acceptance')],
+                'superseded_unexecuted_points':[unresolved(e) for e in entries if e['status']=='superseded_by_effect_authorization']}
+               if any(e.get('semantic_effect_acceptance')for e in entries)else{}),
             'unexecuted_suffix': [unresolved(entry) for entry in entries if entry['status'] == 'not_dispatched'],
             'scope': 'Historical expressions, not a recovery command. Undispatched relative EEF points have no resolved absolute target. Review the actual stop and plan the remaining work; never replay the completed prefix.'}
 
@@ -505,6 +649,15 @@ class EpisodeArtifacts:
         entry['status'] = ('completed' if receipt.get('completed') else
             'outcome_episode_ended' if receipt.get('episode_ended') else
             'attempted_failed' if entry['physical_steps_advanced'] > 0 else 'dispatched_no_physics')
+        effect=receipt.get('semantic_effect_acceptance')
+        if effect:
+            entry['semantic_effect_acceptance']=deepcopy(effect)
+            for number in effect['superseded_undispatched_indices']:
+                skipped=self.ledger['batches'][-1]['expanded_steps'][number]
+                if skipped['status']!='not_dispatched' or skipped['dispatches']:
+                    raise RuntimeError('Effect acceptance cannot supersede a dispatched point')
+                skipped.update(status='superseded_by_effect_authorization',
+                    effect_authorization_id=effect['authorization_id'])
         pending['steps'].append(deepcopy(receipt))
         pending['source_step'] = receipt['source_step']
         self.save_execution_ledger()
@@ -568,9 +721,12 @@ class EpisodeArtifacts:
         self.files.publish(path, value=public(item))
         self.save_execution_ledger(batch_changed=False)
 
-    def publish_object(self, item, index, description, *, revision=0):
+    def publish_object(self, item, index, description, *, revision=0, analysis_cache=None):
         from .grounding_packet import build_focused_context
-        from .cloud_selection import height_auxiliary, write_views
+        from .cloud_selection import height_auxiliary, write_views, write_wrist_view
+        from .guided_observation import interior_patches
+        from .opening_dimensions import observed_recess_direction
+        from .perception import saved_frame
         target = item['object_id']
         suffix = f'/binding_{revision:03d}' if revision else ''
         relative = f'geometry/object_{index:02d}'+suffix
@@ -578,9 +734,30 @@ class EpisodeArtifacts:
         if revision:
             folder = folder/f'binding_{revision:03d}'
         options = {'view_prefix': target+f'_binding_{revision:03d}'} if revision else {}
+        surfaces = item.get('required_surfaces', [])
+        interior = 'interior_support' in surfaces
+        contact = 'contact_surface' in surfaces
+        # A moving part can itself be rigid. Keep its own measured patches
+        # available even if the containing assembly is bound or corrected later.
+        motion = item.get('shape_motion')
+        rigid_contact = (motion == 'rigid' and contact and len(item.get('component_ids', [])) == 1
+                         and any(other.get('shape_motion') == 'articulated' for other in self.handoff['objects']))
+        alignment_planes = [] if motion == 'articulated' or rigid_contact else None
+        if alignment_planes is not None:
+            options['alignment_planes'] = alignment_planes
         context = build_focused_context(self.hub, self.handoff, target, description,
-            folder, active_views_only=True, whole_object=True, **options)
+            folder, active_views_only=True, whole_object=True, analysis_cache=analysis_cache,
+            point_grid=('focus', 3) if contact else None, **options)
+        self.surface_alignment_references.pop(target, None)
+        self.surface_alignment_cache = None
+        if alignment_planes:
+            from .surface_alignment import alignment_references
+            front = self.hub.observations[description['observation_id']].get('agentview')
+            references = alignment_references(alignment_planes, fixed_camera_frame=front)
+            if references:
+                self.surface_alignment_references[target] = references
         views = list(context['selectable_views'])
+        wrist = None
         # Add a gravity projection of the SAME observed points. It supplies a
         # simple horizontal layout without choosing any semantic task part.
         # The original three obliques and their maps remain unchanged/readable.
@@ -590,19 +767,58 @@ class EpisodeArtifacts:
             if source.get('point_group_ids_file'):
                 with np.load(source['point_group_ids_file']) as data:
                     groups = data['point_group_ids'].copy()
-            views += write_views(source['cloud_file'], source.get('sources', []), folder,
+            wrist_id = getattr(self.hub, 'initial_interior_wrist_views', {}).get(target)
+            if not revision and wrist_id:
+                frame = saved_frame(self.hub.run, wrist_id, 'robot0_eye_in_hand')
+                patch = None
+                opening_direction = None
+                if interior:
+                    catalog = getattr(self.hub, 'scene_catalog', None) or {}
+                    components = []
+                    for group_id in item.get('component_ids', []):
+                        component = catalog.get('components', {}).get(group_id)
+                        if component:
+                            components.append({**component, 'patches': [
+                                p for p in component['patches'] if p['observation_id'] == wrist_id
+                                and p['camera'] == 'robot0_eye_in_hand']})
+                    patch = next(iter(interior_patches(components)), None)
+                    if patch is not None:
+                        matching_source = next((candidate for component in components
+                            if any(entry['candidate_id'] == patch['candidate_id'] for entry in component['patches'])
+                            for candidate in component['sources']
+                            if candidate['observation_id'] == wrist_id
+                            and candidate['camera'] == frame['camera']), None)
+                        if matching_source:
+                            opening_direction = observed_recess_direction(
+                                frame, matching_source['bounds_xyxy'], patch)
+                wrist = write_wrist_view(source, frame, wrist_id, folder, mark_points=interior,
+                                         placement_patch=patch, opening_direction=opening_direction)
+                if wrist and patch is not None:
+                    wrist['observed_horizontal_patch'] = {
+                        'source_step': frame['step'],
+                        'height_world_z_m': round(patch['world_height_m'], 3),
+                        'span_world_xy_m': [round(value, 3) for value in patch['observed_span_xyz_m'][:2]],
+                        'scope': 'Visible patch only. Its task role and any hidden extent are unconfirmed.'}
+            tops = write_views(source['cloud_file'], source.get('sources', []), folder,
                 source['view_id']+'_gravity', (0, 0, 1), role=source['role'],
-                selectable=source['selectable'], group_ids=groups, directions=[('top', (0, 0, 1))])
+                selectable=source['selectable'], group_ids=groups, directions=[('top', (0, 0, 1))],
+                size=getattr(self.hub.robot, 'size', 1024),
+                point_grid=(('top', 5) if not (wrist and wrist.get('reference_points'))
+                            and (interior or not contact) else None))
+            views.extend({**view, 'projection_role': 'gravity_top'} for view in tops)
+            if wrist:
+                views.append(wrist)
         entries = []
-        for view_index, view in enumerate(views):
+        for view in views:
             path = self.publish_view(view, target, relative)
             height = height_auxiliary(view, folder/'height')
             height_path = self.publish_view(height, target, relative)
             entry = {'rgb': path, 'height': height_path, 'view_id': view['view_id']}
-            if view_index >= len(context['selectable_views']):
-                entry['projection_role'] = 'gravity_top'
+            if 'projection_role' in view:
+                entry['projection_role'] = view['projection_role']
             entries.append(entry)
         self.object_entries[target] = {**deepcopy(item), 'binding_revision': revision, 'views': entries,
+            'observed_opening_direction': wrist.get('opening_direction') if wrist else None,
             'geometry_available': context['local_context_available'],
             'observed_extent_groups': context.get('observed_extent_groups'),
             'horizontal_layers': context.get('horizontal_layers'),
@@ -613,13 +829,15 @@ class EpisodeArtifacts:
     def default_object_image_paths(self):
         entries = [self.object_entries.get(item['object_id'], {}).get('views', [])
             for item in self.handoff['objects']]
-        # Same rule for every object: source-facing focus, one fixed side, top.
-        # A side-opening object still has two obliques; the other side is indexed.
+        # Use the measured view first for a cavity so it survives the image budget.
         ordered = []
         for views in entries:
             tops = [view for view in views if view.get('projection_role') == 'gravity_top']
-            sides = [view for view in views if view.get('projection_role') != 'gravity_top']
-            ordered.append([sides[0], sides[-1], tops[0]] if len(sides) >= 3 and tops else views)
+            wrist = next((view for view in views if view.get('projection_role') == 'interior_wrist'), None)
+            sides = [view for view in views if 'projection_role' not in view]
+            if len(sides) >= 3 and tops:
+                views = [wrist, sides[0], tops[0]] if wrist else [sides[0], sides[-1], tops[0]]
+            ordered.append(views)
         entries = ordered
         # Give every object its first view before adding second/third angles.
         # Reserve the existing 24-image window for six explicit reads, initial
@@ -743,8 +961,32 @@ class EpisodeArtifacts:
         from .current_geometry import validate_rectangle, validate_selection
         from .perception import saved_frame
         validate_request_snapshot(self, answer, request_step)
-        if answer['object_id'] not in {item['object_id'] for item in self.handoff['objects']}:
+        known = {item['object_id'] for item in self.handoff['objects']}
+        if answer['object_id'] not in known:
             raise ValueError('Refresh only an existing task object')
+        if answer['mode'] == 'measure_parts':
+            from .opening_dimensions import saved_geometry_filter
+            from .opening_parts import measure_part_surfaces
+            frames = {}
+
+            def load_source(source):
+                key = (source['observation_id'], source['camera'])
+                if key not in self.seen_rgb:
+                    raise ValueError('View the native image before identifying a part')
+                if key not in frames:
+                    frames[key] = saved_frame(self.hub.run, *key)
+                return {**source, 'frame': frames[key]}
+
+            part_inputs = [load_source(v) for v in answer['parts']]
+            if any(v['object_id'] not in known for v in part_inputs):
+                raise ValueError('Measure only named parts in the current task')
+            steps = {frame['step'] for frame in frames.values()}
+            initial_step = self.handoff['source_step']
+            if steps != {request_step} and max(steps) > initial_step:
+                raise ValueError('Part measurement requires one current step or pre-manipulation acquisition views')
+            with saved_geometry_filter(self.hub, part_inputs) as frame_filter:
+                parts, _ = measure_part_surfaces(part_inputs, frame_filter=frame_filter)
+            return {'part_measurements': parts}
         if answer['mode'] == 'inspect':
             sources = answer.get('sources')
             if sources is None:
@@ -792,6 +1034,8 @@ class EpisodeArtifacts:
     def refresh_object(self, answer, prepared):
         """New per-episode evidence, never a grasp or object-identity oracle."""
         started = time.perf_counter()
+        if answer['mode'] == 'measure_parts':
+            return self.publish_part_measurement(answer, prepared), [], False
         if answer['mode'] == 'inspect':
             from .current_geometry import inspect_snapshot
             index = len(self.geometry_inspections)+1
@@ -855,7 +1099,7 @@ class EpisodeArtifacts:
         revision = self.binding_revisions.get(target, 0)+1
         folder = self.hub.run/'single_a_geometry'/f'object_{index:02d}'/f'current_binding_{revision:03d}'
         result = selected_geometry(prepared['inspection'], answer['candidate_ids'], self.hub.robot.steps,
-            folder, f'object_{index:02d}_current_{revision:03d}')
+            folder, f'object_{index:02d}_current_{revision:03d}', size=getattr(self.hub.robot, 'size', 1024))
         carried_pose_rebind = (self.rebind_carried_pose(target, answer, result, folder)
             if answer.get('rebind_held_pose') is True else None)
         before = deepcopy(self.object_entries[target])
@@ -900,13 +1144,33 @@ class EpisodeArtifacts:
         self.hub.emit({'event': 'single_a_current_geometry_bound', **result})
         return result, [], True
 
+    def publish_part_measurement(self, answer, prepared):
+        from .observed_dimensions import dimension_context, write_measurements
+        target = answer['object_id']
+        step = self.hub.robot.steps
+        audit = f'geometry/{answer["mode"]}_{len(self.files.entries):05d}.json'
+        records = {}
+        result = {'object_id': target, 'robot_actions': 0, 'new_camera_observations': 0}
+        parts = {identity: {**part, 'audit_path': audit}
+            for identity, part in prepared.get('part_measurements', {}).items()}
+        if parts:
+            records.update({identity: {'visible_part_surfaces': part} for identity, part in parts.items()})
+            result['part_surfaces'] = {identity: {**part, 'current_coordinates': part['source_steps'] == [step]}
+                for identity, part in parts.items()}
+        self.files.publish(audit, value=result)
+        write_measurements(self.hub.run, records)
+        self.files.publish('dimensions.json', source=self.hub.run/'dimensions.json')
+        if self.latest is not None:
+            self.latest['dimensions'] = dimension_context(self.hub.run,
+                {item['object_id'] for item in self.handoff['objects']}, current_source_step=step)
+            self.publish_available_sources()
+        self.hub.emit({'event': 'single_a_part_geometry_measured', 'mode': answer['mode'], **result})
+        return result
+
     def rebind_carried_pose(self, target, answer, selected, folder):
         """An explicit bind may revise the same grasp relation, never reseed it."""
-        from .carry_reference import (pose_rebind_identity_error, relocalization_readiness,
-            relocalize_reference, suspend)
-        from .object_registration import register_object
+        from .carry_reference import pose_rebind_identity_error, relocalization_readiness, suspend
         from .observed_dimensions import invalidate_carried_dimensions
-        from .perception import saved_frame
         state = self.hub.robot.state()
         reference = getattr(self.hub, 'carried_surface_reference', None)
         epoch = self.hub.episode_state.data.get('grasp_epoch', 0)
@@ -944,21 +1208,6 @@ class EpisodeArtifacts:
         reason = relocalization_readiness(reference, **request)
         if reason:
             return unavailable(reason)
-        # The matching template is this grasp's original sample set, not a later
-        # partial view or an unrelated initial whole-object coordinate frame.
-        world = reference['original_world_xyz_m']
-        old = {'world_xyz_m':world, 'rgb':reference['rgb']}
-        sources = reference.get('source_observations', [])
-        if sources:
-            with np.load(reference['source_cloud_file']) as source:
-                ids = reference['point_ids']
-                old['pixel_xy'] = source['pixel_xy'][ids].copy()
-                key = 'source_index' if 'source_index' in source else 'source_id'
-                old['source_index'] = source[key][ids].copy()
-                capture_key = 'original_world_xyz_m' if 'original_world_xyz_m' in source else 'world_xyz_m'
-                old['original_world_xyz_m'] = source[capture_key][ids].astype(float)
-                if not np.array_equal(source['world_xyz_m'][ids].astype(float), world):
-                    return unavailable('original_source_file_changed')
         with np.load(selected['cloud_file']) as source:
             count = len(source['world_xyz_m'])
         # A explicitly declared all selected fragments to belong to one rigid
@@ -968,8 +1217,7 @@ class EpisodeArtifacts:
         np.savez_compressed(group_file, point_group_ids=np.ones(count, np.int32))
         inspection = {'cloud_file':selected['cloud_file'],
             'point_group_ids_file':str(group_file), 'source_step':state['step']}
-        registration = register_object(old, sources, inspection, current_frames,
-            lambda identity, camera: saved_frame(self.hub.run, identity, camera))
+        registration = self.fit_retained_grasp(reference, inspection, current_frames)
         after = self.hub.robot.state()
         if (after != state or self.hub.episode_state.data.get('grasp_epoch',0) != epoch
                 or getattr(self.hub,'carried_target_id',None) != target
@@ -984,18 +1232,124 @@ class EpisodeArtifacts:
         if registration.get('status') != 'accepted':
             return {**unavailable(registration.get('reason','no_supported_unique_registration')),
                 'audit_file':public_audit, 'registration_wall_s':registration['wall_s']}
-        # Save the original relation before the sole commit. A failed fit leaves
-        # that relation suspended and preserves all point IDs/colors and warnings.
+        result = self.commit_carried_fit(reference, request, registration, folder)
+        return {**result, 'audit_file':public_audit, 'registration_wall_s':registration['wall_s']}
+
+    def fit_retained_grasp(self, reference, inspection, frames):
+        from .object_registration import register_object
+        from .perception import saved_frame
+        world = reference['original_world_xyz_m']
+        old = {'world_xyz_m': world, 'rgb': reference['rgb']}
+        sources = reference.get('source_observations', [])
+        if sources:
+            with np.load(reference['source_cloud_file']) as source:
+                ids = reference['point_ids']
+                old['pixel_xy'] = source['pixel_xy'][ids].copy()
+                key = 'source_index' if 'source_index' in source else 'source_id'
+                old['source_index'] = source[key][ids].copy()
+                capture_key = 'original_world_xyz_m' if 'original_world_xyz_m' in source else 'world_xyz_m'
+                old['original_world_xyz_m'] = source[capture_key][ids].astype(float)
+                if not np.array_equal(source['world_xyz_m'][ids].astype(float), world):
+                    return {'status': 'unavailable', 'reason': 'original_source_file_changed', 'wall_s': 0.}
+        return register_object(old, sources, inspection, frames,
+            lambda identity, camera: saved_frame(self.hub.run, identity, camera), confirm_feature_pose=True)
+
+    def commit_carried_fit(self, reference, request, registration, folder):
+        from .carry_reference import relocalize_reference
+        # Preserve the relation and frozen samples before the sole commit.
         np.savez(Path(folder)/'carried_relation_before.npz',
             original_local_xyz_m=reference['original_local_xyz_m'],
             original_world_xyz_m=reference['original_world_xyz_m'],
             local_xyz_m=reference['local_xyz_m'], point_ids=reference['point_ids'])
         result = relocalize_reference(reference, **request, registration=registration,
-            frozen_world_xyz_m=world)
+            frozen_world_xyz_m=reference['original_world_xyz_m'])
         if result['status']=='relocalized':
             np.savez(Path(folder)/'carried_relation_after.npz',
                 local_xyz_m=reference['local_xyz_m'], point_ids=reference['point_ids'])
-        return {**result, 'audit_file':public_audit, 'registration_wall_s':registration['wall_s']}
+        return result
+
+    @staticmethod
+    def recovery_view_instruction(observation_id):
+        return {'current_rgb': [f'observations/{observation_id}/{camera}.png'
+                for camera in ('agentview', 'robot0_eye_in_hand')],
+            'instruction': 'If old shape coordinates are needed, show the target with current depth. '
+                'Use a clear existing view or plan a safe wrist viewpoint with execute_actions. '
+                'Frame the target body and a distinctive part; separate it visually from the hand, '
+                'nearby objects and the rim. Inspect a tight rectangle with refresh_object(mode=inspect). '
+                'Use the resulting current visible points, or explicitly rebind a clean patch '
+                'if the same object is visibly still grasped.'}
+
+    def try_automatic_carried_pose(self, target, observation_id, gripper_geometry):
+        from scipy.spatial.transform import Rotation
+        from .carry_reference import automatic_carried_identity_error, measured_pad_region_support
+        from .current_geometry import inspect_snapshot
+        from .observed_clearance import ObservedClearance
+
+        hub = self.hub
+        reference = getattr(hub, 'carried_surface_reference', None)
+        state = hub.robot.state()
+        episode = hub.episode_state.data
+        epoch = episode.get('grasp_epoch', 0)
+        declared = getattr(hub, 'carried_target_id', None)
+        unavailable = {'status': 'coordinates_unavailable',
+            'recovery_view': self.recovery_view_instruction(observation_id)}
+        identity_error = automatic_carried_identity_error(reference, target, episode, state, declared)
+        if identity_error:
+            return {**unavailable, 'reason': identity_error}
+        if reference.get('validity') != 'suspended' or reference.get('original_world_xyz_m') is None:
+            return {**unavailable, 'reason': 'no_suspended_original_grasp_to_register'}
+        item = next(value for value in self.handoff['objects'] if value['object_id'] == target)
+        if item.get('shape_motion') != 'rigid':
+            return {**unavailable, 'reason': 'whole_referenced_shape_is_not_declared_rigid'}
+        pads = [pad['bounds_in_eef_tool_m'] for finger in (gripper_geometry or {}).get('fingers', [])
+            for pad in finger['pads'] if pad is not None]
+        frames = list(hub.observations.get(observation_id, {}).values())
+        if len(pads) != 2 or not frames or any(frame['step'] != state['step'] for frame in frames):
+            return {**unavailable, 'reason': 'current_rgbd_or_measured_pad_geometry_unavailable'}
+        attempt = (reference['reference_id'], reference['relation_revision'], observation_id)
+        if attempt in self.automatic_carried_attempts:
+            return self.automatic_carried_attempts[attempt]
+        rotation = Rotation.from_quat(state['quaternion_xyzw']).as_matrix()
+        origin = np.asarray(state['position'])
+        previous = np.concatenate([reference['local_xyz_m'], np.asarray(pads).reshape(-1, 3)])
+        predicted = previous @ rotation.T + origin
+        low, high = predicted.min(axis=0) - .05, predicted.max(axis=0) + .05
+        filter_robot = ObservedClearance(hub.executor.ik)
+        inputs = [{'frame': frame, 'observation_id': observation_id,
+            'bounds_xyxy': [0, 0, frame['depth_m'].shape[1], frame['depth_m'].shape[0]]} for frame in frames]
+        root = hub.run/'single_a_registration'/'automatic_carried'
+        index = len(self.automatic_carried_attempts) + 1
+        folder = root/f'attempt_{index:04d}'
+        table_path = hub.run/'table_context/context.json'
+        table = json.loads(table_path.read_text()) if table_path.exists() else {}
+        inspection = inspect_snapshot(inputs, state['step'], folder,
+            non_robot_mask=lambda xyz: filter_robot.non_robot_mask(xyz, state, margin=.001),
+            table_height=table.get('observed_table_height_m'), render_images=False,
+            sample_bounds_world=(low, high))
+        registration = self.fit_retained_grasp(reference, inspection, frames)
+        result = {**unavailable, 'reason': registration['reason']}
+        if registration['status'] == 'accepted':
+            support = measured_pad_region_support(registration, inspection, state, pads,
+                reference['original_world_xyz_m'])
+            registration['measured_pad_region_support'] = support
+            result['reason'] = 'fit_has_no_current_pad_region_support'
+            if support['supported']:
+                if (hub.robot.state() != state or hub.episode_state.data.get('grasp_epoch', 0) != epoch
+                        or getattr(hub, 'carried_surface_reference', None) is not reference
+                        or getattr(hub, 'carried_target_id', None) != declared
+                        or automatic_carried_identity_error(reference, target, hub.episode_state.data, state, declared)):
+                    raise RuntimeError('Robot or grasp state changed during automatic registration')
+                request = dict(object_id=target, grasp_epoch=epoch, explicit_pose_rebind=False,
+                    automatic_pad_support=True, point_set_scope='one_rigid_object', current_state=state)
+                result = self.commit_carried_fit(reference, request, registration, folder)
+        audit = f'geometry/registration/automatic_carried_{index:04d}.json'
+        self.files.publish(audit, value={'object_id': target, 'observation_id': observation_id,
+            'fit': registration, 'result': result})
+        result = {**result, 'audit_file': audit, 'robot_actions': 0, 'agent_requests': 0,
+            'holding_certified': False}
+        self.automatic_carried_attempts[attempt] = result
+        hub.emit({'event': 'single_a_automatic_carried_pose', 'object_id': target, **result})
+        return result
 
     def prepare_failure_geometry(self, stage, receipt):
         """Refresh changed geometry, without equating motor tracking with object movement."""
@@ -1027,7 +1381,7 @@ class EpisodeArtifacts:
         rows = []
         for batch in self.ledger['batches']:
             for entry in batch['expanded_steps']:
-                if entry['status'] in ('completed', 'not_dispatched', 'dispatch_started'):
+                if entry['status'] in ('completed', 'not_dispatched', 'dispatch_started','superseded_by_effect_authorization'):
                     continue
                 actual = entry.get('actual_result') or {}
                 result = actual.get('result') or {}
@@ -1035,6 +1389,8 @@ class EpisodeArtifacts:
                 tracking = result.get('tracking') or {}
                 rows.append({'batch': batch['batch'], 'location': deepcopy(entry['location']),
                     'status': entry['status'], 'target_id': entry.get('target_id'), 'intent': entry.get('intent'),
+                    **({'semantic_effect_acceptance':deepcopy(entry['semantic_effect_acceptance'])}
+                       if entry.get('semantic_effect_acceptance')else{}),
                     'source_step_end': entry.get('source_step_end'),
                     'original_expression': deepcopy(entry.get('selection_expression')),
                     'recorded_absolute_goal': deepcopy(goal),
@@ -1168,6 +1524,18 @@ class EpisodeArtifacts:
         active = active_reference(self.hub)
         if active and active['object_id'] == target:
             return {'status': 'held_coordinates_available', 'robot_actions': 0, 'agent_requests': 0}
+        carried = getattr(self.hub, 'carried_surface_reference', None) or {}
+        latest = self.latest or {}
+        if carried.get('object_id') == target and carried.get('validity') == 'suspended':
+            geometry = latest.get('geometry', {}).get('robot_gripper_geometry')
+            result = self.try_automatic_carried_pose(target, snapshot['observation_id'], geometry)
+            if result['status'] == 'relocalized' and not active_reference(self.hub):
+                return {**result, 'status': 'coordinates_unavailable_pending_contact_review',
+                    'recovery_view': self.recovery_view_instruction(snapshot['observation_id'])}
+            return result
+        if carried.get('object_id') == target and self.hub.robot.state().get('gripper_command') == 1.:
+            return {'status': 'coordinates_unavailable_pending_contact_review',
+                'recovery_view': self.recovery_view_instruction(snapshot['observation_id'])}
         changed = self.hub.journal.data['objects'].get(target, {}).get('invalidated_at_step')
         if changed is None:
             return {'status': 'original_static_coordinates_available', 'robot_actions': 0, 'agent_requests': 0}
@@ -1175,7 +1543,8 @@ class EpisodeArtifacts:
             return {'status': 'registered_coordinates_available', 'robot_actions': 0, 'agent_requests': 0}
         attempt = (target, snapshot['snapshot_id'])
         if attempt in self.pose_attempts:
-            return {'status': 'coordinates_unavailable', 'reason': 'Matching already attempted on this snapshot'}
+            return {'status': 'coordinates_unavailable', 'reason': 'Matching already attempted on this snapshot',
+                'recovery_view': self.recovery_view_instruction(snapshot['observation_id'])}
         self.pose_attempts.add(attempt)
         from .current_geometry import inspect_snapshot
         from .perception import saved_frame
@@ -1198,7 +1567,10 @@ class EpisodeArtifacts:
             self.pose_inspections[key] = inspect_snapshot(inputs, snapshot['source_step'],
                 snapshot['folder']/'pose_inspection', non_robot_mask=mask,
                 table_height=table.get('observed_table_height_m'), render_images=False)
-        return self.relocalize_object(target, self.pose_inspections[key])
+        result = self.relocalize_object(target, self.pose_inspections[key])
+        if not result.get('coordinates_available'):
+            result['recovery_view'] = self.recovery_view_instruction(snapshot['observation_id'])
+        return result
 
     def publish_point_data(self, view, owner, folder):
         """Retain exact binary geometry once; expose references, never XYZ dumps."""
@@ -1238,7 +1610,7 @@ class EpisodeArtifacts:
         self.views[key], self.owners[key], self.image_paths[key] = deepcopy(view), owner, path
         self.files.publish(folder+'/'+key+'.json', value={**public_view(view), 'image_path': path,
             'object_id': owner, **projection_frame(view), **point_data,
-            'point_lookup': 'Exact saved point table; use view_id and pixel_xy in move. No separate query needed.'})
+            'point_selection': 'Use the exact view_id and pixel in move.'})
         return path
 
     def read_image(self, path, *, remember=True):
@@ -1291,6 +1663,17 @@ class EpisodeArtifacts:
                     'not the current object pose; use the separately supplied pose rotation and current RGB.')
             record.pop('retired_reason', None)
             self.seen_views.add(key)
+        if record.get('reference_points'):
+            timing = record['point_time_status']
+            if (not record['selectable'] or timing.get('invalidated_at_step') is not None
+                    or timing.get('coordinate_policy')):
+                record.pop('reference_points')
+                record.pop('reference_point_scope')
+        if record.get('opening_direction'):
+            timing = record.get('point_time_status', {})
+            if (not record['selectable'] or timing.get('invalidated_at_step') is not None
+                    or timing.get('coordinate_policy')):
+                record.pop('opening_direction')
         if remember and record.get('view_id') not in self.retired_views:
             # The bounded visual working set follows A's explicit image reads,
             # including native historical views needed to resolve structure.
@@ -1396,14 +1779,15 @@ class EpisodeArtifacts:
         from .scene_catalog import public_catalog
         started = time.perf_counter()
         description, _ = self.hub.observe()
+        analysis_cache = []
         for index, item in enumerate(self.handoff['objects']):
-            self.publish_object(item, index, description)
+            self.publish_object(item, index, description, analysis_cache=analysis_cache)
         catalog = getattr(self.hub, 'scene_catalog', None)
         scene = None
         if catalog:
             scene = public_catalog(catalog, objects=self.handoff['objects'], journal=self.hub.journal.data)
             scene_images, scene_data = [], []
-            for view in catalog.get('views', []):
+            for view in [*catalog.get('views', []), *catalog.get('refined_views', [])]:
                 # Overview is context; object-local exact maps are the selectable sources.
                 path = 'scene/'+view['view_id']+'.png'
                 point_data = self.publish_point_data(view, None, 'scene')
@@ -1414,7 +1798,8 @@ class EpisodeArtifacts:
             scene = {'catalog': scene, 'image_paths': scene_images, 'point_data': scene_data}
         self.scene_entry = scene
         self.publish_scene()
-        self.files.publish('usage.md', source=self.hub.project_root/'prompts/task_single.md')
+        self.files.publish('usage.md', text=task_instructions(self.hub.project_root,
+            local_transit_detours=getattr(self.hub, 'local_transit_detours', False)))
         self.sync_observations()
         self.hub.emit({'event': 'single_a_artifacts_prepared', 'objects': len(self.object_entries),
             'cloud_views': len(self.views), 'wall_s': time.perf_counter()-started,
@@ -1458,11 +1843,14 @@ class EpisodeArtifacts:
             for camera in ('agentview', 'robot0_eye_in_hand'):
                 name = 'observations/'+folder.name+'/'+camera+'.png'
                 if name not in self.files.entries:
-                    frame = native_camera_frame(next((item for item in metadata.get('cameras', [])
-                        if item.get('camera') == camera), {}))
+                    recorded = next((item for item in metadata.get('cameras', [])
+                        if item.get('camera') == camera), {})
+                    frame = native_camera_frame(recorded)
+                    size = getattr(self.hub.robot, 'size', 1024)
                     self.files.publish(name, source=folder/(camera+'.png'), metadata={
                         'kind': 'native_rgb', 'observation_id': folder.name, 'camera': camera,
-                        'source_step': metadata['source_step'], 'width': 1024, 'height': 1024,
+                        'source_step': metadata['source_step'],
+                        'width': recorded.get('width', size), 'height': recorded.get('height', size),
                         **({'camera_frame': frame} if frame is not None else {})})
 
     def packet(self, description, reference):
@@ -1472,7 +1860,8 @@ class EpisodeArtifacts:
             'operation_reference_target_id': reference,
             'cloud_views': [public_view(self.views[key]) for key in self.cloud_keys(reference)],
             'image_references': [{'observation_id': key, 'camera': camera} for key, camera in sorted(self.seen_rgb)],
-            'observed_opening_frames': [], 'motion_check_mode': 'ik_only' if self.hub.ik_only else 'observed_surfaces'}
+            'observed_opening_frames': [], 'motion_check_mode': getattr(self.hub, 'motion_check_mode',
+                'ik_only' if self.hub.ik_only else 'observed_surfaces')}
 
     def validate_point(self, selection, reference, *, request_step=None):
         from .cloud_selection import resolve_cloud_point
@@ -1542,12 +1931,49 @@ class EpisodeArtifacts:
                 raise ValueError('Held-object pixels precede the current physical state; use current evidence, a static destination or dynamic EEF')
         invalidated = self.hub.journal.data['objects'].get(reference, {}).get('invalidated_at_step')
         if invalidated is not None and source_step < invalidated:
-            raise ValueError('Selected point predates actual object motion/contact change; use current native RGB, a static destination or dynamic EEF')
+            error = NativePointStale if anchor['kind'] == 'image_point' else ValueError
+            raise error('Selected point predates actual object motion/contact change; use current native RGB, a static destination or dynamic EEF')
         return {'kind': anchor['kind'], 'owner': reference, 'source_step': source_step}
+
+    def current_surface_alignment(self, description, clearance):
+        from .surface_alignment import alignment_targets
+        targets = alignment_targets(self.handoff['objects'], self.surface_alignment_references)
+        identity = description['observation_id']
+        key = identity, tuple(targets)
+        if not targets or self.hub.robot.steps != description['source_step']:
+            return {}
+        if self.surface_alignment_cache and self.surface_alignment_cache[0] == key:
+            return self.surface_alignment_cache[1]
+        ik = self.hub.executor.ik
+        if not hasattr(ik, 'model'):
+            return {}
+        geometry = clearance
+        if geometry is None:
+            from .observed_clearance import ObservedClearance
+            if self.surface_alignment_filter is None:
+                self.surface_alignment_filter = ObservedClearance(ik)
+            geometry = self.surface_alignment_filter
+        frames = list(self.hub.observations[identity].values())
+        state = self.hub.robot.state()
+        if state['step'] != description['source_step']:
+            return {}
+        from .surface_alignment import measure_alignment
+        started = time.perf_counter()
+        try:
+            evidence = {target: measure_alignment(self.surface_alignment_references[target], frames,
+                observation_id=identity, source_step=state['step'],
+                frame_filter=lambda frame, points: geometry.non_robot_mask(points, state, margin=.004))
+                for target in targets}
+        finally:
+            geometry.set_state(state)
+        self.surface_alignment_cache = key, evidence
+        self.hub.emit({'event': 'articulated_surface_alignment_measured', 'observation_id': identity,
+            'source_step': state['step'], 'wall_s': time.perf_counter() - started, 'evidence': evidence})
+        return evidence
 
     @timed('current_state_packet')
     def current(self, executor, folder):
-        from .observed_dimensions import dimension_context
+        from .observed_dimensions import dimension_context, update_operation_surface_ranges
         from .held_pose_review import held_pose_comparison
         description, _ = self.hub.observe()
         self.sync_observations()
@@ -1555,6 +1981,22 @@ class EpisodeArtifacts:
         target = self.handoff['objects'][0]['object_id']
         packet = self.packet(description, target)
         clearance = executor._refresh_runtime(packet, {'primitive': 'move', 'target_id': target}, description, folder)
+        reference = getattr(self.hub, 'carried_surface_reference', None) or {}
+        recovery = None
+        if reference.get('validity') == 'suspended' and reference.get('object_id') in self.object_entries:
+            if reference.get('suspended_at_step') == description['source_step']:
+                recovery = self.try_automatic_carried_pose(reference['object_id'],
+                    description['observation_id'], packet.get('robot_gripper_geometry'))
+                if recovery['status'] == 'relocalized':
+                    clearance = executor._refresh_runtime(packet, {'primitive': 'move', 'target_id': target},
+                        description, folder)
+            if reference.get('validity') == 'suspended':
+                recovery = recovery or {'status': 'coordinates_unavailable',
+                    'recovery_view': self.recovery_view_instruction(description['observation_id'])}
+        if recovery is not None:
+            packet['carried_geometry_recovery'] = recovery
+        if clearance is not None and hasattr(clearance, 'points'):
+            update_operation_surface_ranges(self.hub.run, description, clearance.points)
         episode = executor.hub.episode_state.data
         carried_local = getattr(clearance, 'carried_local', None)
         if episode.get('contact_warning') or episode.get('carry_premise') == 'invalidated_by_contact_change':
@@ -1567,7 +2009,10 @@ class EpisodeArtifacts:
             'observation_id': description['observation_id'], 'robot_state': public(description['state']),
             'geometry': packet, 'dimensions': dimension_context(self.hub.run,
                 {item['object_id'] for item in self.handoff['objects']}, current_source_step=description['source_step']),
-            'reference_geometry': reference_working_card(packet, carried_local),
+            'reference_geometry': reference_working_card(packet, carried_local, entries=[
+                (owner, item['observed_opening_direction']) for owner, item in self.object_entries.items()
+                if item.get('observed_opening_direction')
+                and self.point_time_status(owner)['invalidated_at_step'] is None]),
             'held_pose_comparison': comparison,
             'robot_geometry_file': 'robot_geometry.json',
             'held_claim': executor.hub.episode_state.data.get('a_held_claim'),
@@ -1625,12 +2070,16 @@ class EpisodeArtifacts:
         with timings_for(self.hub).scope('current_cloud_files'):
             self.live_cloud_files.update(description)
         value['current_clouds'] = self.live_cloud_files.status(description)
+        alignment = self.current_surface_alignment(description, clearance)
+        if alignment:
+            value['articulated_surface_alignment'] = alignment
         recovery_candidate = getattr(self.hub, 'async_recovery_candidate', None)
         if recovery_candidate is not None:
             self.files.publish('sketch/recovery_reference.json', value={'candidate': recovery_candidate,
                 'executable': False, 'scope': 'Historical intent only. Use actual stop to repair; stale coordinates stay invalid.'})
             value['async_recovery_reference'] = {'candidate_id': recovery_candidate['candidate_id'],
-                'intent': recovery_candidate.get('intent', recovery_candidate['reason']), 'executable': False, 'path': 'sketch/recovery_reference.json'}
+                'intent': recovery_candidate.get('intent') or recovery_candidate.get('reason'),
+                'executable': False, 'path': 'sketch/recovery_reference.json'}
         self.latest = value
         self.publish_available_sources()
         return value
@@ -1638,12 +2087,15 @@ class EpisodeArtifacts:
     def validate_semantic_assessment(self, answer, *, finish=False):
         """Check provenance/identity of statements, never their semantic truth."""
         def viewed(paths):
+            entries = []
             for path in paths:
                 self.files.path(path)
                 canonical = self.files.canonical_name(path)
                 canonical = self.files.image_aliases.get(canonical, canonical)
                 if canonical not in self.seen_paths:
                     raise ValueError('Semantic evidence must cite image paths actually viewed by this A')
+                entries.append(self.files.entries[canonical])
+            return entries
         previous = {(item['object_id'], item['task_phrase']): item
             for item in self.hub.episode_state.data.get('a_task_referents', [])}
         keys = set()
@@ -1665,22 +2117,32 @@ class EpisodeArtifacts:
             return
         if not any(goal['goal'] == self.handoff['task'] for goal in answer['goal_evidence']):
             raise ValueError('goal_evidence must include the entire original_task verbatim; partial goals do not replace the full task')
+        current_full_goal = False
         for goal in answer['goal_evidence']:
             if not goal['goal'].strip() or goal['goal'] not in self.handoff['task']:
                 raise ValueError('goal_evidence.goal must be a verbatim original_task phrase; put any part interpretation in interpretation')
-            viewed(goal['image_paths'])
+            entries = viewed(goal['image_paths'])
+            if goal['goal'] == self.handoff['task']:
+                current_full_goal |= any(entry.get('kind') == 'native_rgb'
+                    and entry.get('source_step') == self.hub.robot.steps for entry in entries)
         if answer['status'] == 'success':
             if any(goal['assessment'] != 'satisfied' or not goal.get('interpretation', '').strip()
                     for goal in answer['goal_evidence']):
-                raise ValueError('Success requires satisfied evidence and a separate interpretation for every original-task goal; use blocked for unknown')
+                raise ValueError('Success requires satisfied evidence and a separate interpretation for every original-task goal. '
+                    'If evidence is incomplete, check the current observations and continue any remaining feasible actions.')
             if any(item['status'] == 'unresolved' for item in previous.values()):
-                raise ValueError('Task-part interpretations remain unresolved; update them from structural evidence or finish blocked')
+                raise ValueError('Task-part interpretations remain unresolved. Check the visible structure and update '
+                    'the interpretation when the evidence supports it.')
+            if self.ledger['batches'] and not current_full_goal:
+                raise ValueError('A success assessment after execution must cite a viewed native image from the '
+                    'latest actual outcome for the full task. Earlier images can support parts that are now hidden.')
 
     @timed('model_reference_packaging')
     def reference_parts(self, paths):
         """A fixed historical visual reference, separate from changing robot state."""
+        from .observed_dimensions import dimension_context
         from .stage_context import EPISODE_REFERENCES
-        parts = [{'type': 'text', 'text': json.dumps({'phase': EPISODE_REFERENCES,
+        references = {'phase': EPISODE_REFERENCES,
             'assembled_at_source_step': self.hub.robot.steps, 'original_task': self.handoff['task'],
             'historical_evidence_only': True,
             'objects': [{key: item[key] for key in ('object_id', 'component_ids', 'description', 'interactions', 'required_surfaces', 'shape_motion', 'identity_correction')
@@ -1690,11 +2152,50 @@ class EpisodeArtifacts:
                 for item in self.object_image_index()],
             'entry_files': ['scene.json', 'dimensions.json', 'current.json', 'index.json'],
             'instruction': 'Historical scene/shape references. Check CURRENT owner invalidations before selecting a point. '
-                'Read an indexed image once before selecting it; additional angles and full metadata remain in scene.json.'},
-            ensure_ascii=False)}]
+                'Read an indexed image once before selecting it; additional angles and full metadata remain in scene.json.'}
+        groups = ((self.scene_entry or {}).get('catalog') or {}).get('components', [])
+        nearby_groups = [
+            {'group_id': group['component_id'], 'source_step': group['last_observed_step'],
+             'observed_bounds_world_m': np.round(group['observed_bounds_world_m'], 3).tolist()}
+            for group in groups if not group['semantic_aliases']]
+        if nearby_groups:
+            references['other_scene_surfaces'] = {
+                'groups': nearby_groups,
+                'scope': 'Measured scene groups beyond the task bindings. Check the full arm route past their '
+                         'observed bounds, including behind the wrist. Use current RGB after any possible displacement.'}
+        parts = [{'type': 'text', 'text': json.dumps(references, ensure_ascii=False)}]
+        dimensions = dimension_context(self.hub.run, self.object_entries,
+                                       current_source_step=self.hub.robot.steps)['objects']
+        sized_owners = set()
         for path in dict.fromkeys(paths):
             record, picture = self.read_image(self.live_cloud_files.latest_alias(path), remember=False)
-            parts.extend([{'type': 'text', 'text': json.dumps(working_cloud_record(record))}, picture])
+            card = working_cloud_record(record)
+            owner = record.get('object_id')
+            obj = self.object_entries.get(owner)
+            timing = record.get('point_time_status', {})
+            if (obj is not None and owner not in sized_owners and record.get('selectable')
+                    and timing.get('invalidated_at_step') is None and not timing.get('coordinate_policy')):
+                extents = obj.get('observed_extent_groups') or {}
+                groups = sorted(extents.get('components', []), key=lambda row: -row['voxel_count'])[:2]
+                scale = {'source_steps': extents.get('source_steps', []),
+                    'visible_group_spans_world_xyz_m': [
+                        [row['group_id'], *[round(value, 3) for value in row['robust_span_world_m']]]
+                        for row in groups],
+                    'scope': 'Rows are group ID and observed X/Y/Z span at capture. '
+                        'Connected fragments may include adjacent parts. Use any valid pixel.'}
+                view = self.views.get(record.get('view_id'), {})
+                if view.get('observed_horizontal_patch'):
+                    scale['visible_horizontal_patch'] = view['observed_horizontal_patch']
+                if {'opening', 'interior_support'}.intersection(obj.get('required_surfaces', [])):
+                    opening = dimensions.get(owner, {}).get('opening_cross_sections') or {}
+                    entry = opening.get('entry', {})
+                    scale['measured_opening'] = {
+                        'entry_width_m': entry.get('width_m'), 'entry_height_m': entry.get('height_m'),
+                        'source_steps': opening.get('source_steps', []),
+                        'scope': 'Paired visible edges only. Null is unknown. Inner floor points do not specify the opening.'}
+                card['observed_scale'] = scale
+                sized_owners.add(owner)
+            parts.extend([{'type': 'text', 'text': json.dumps(card)}, picture])
         return parts
 
     def feedback_parts(self, extra_paths=()):
@@ -1832,8 +2333,8 @@ def single_budget(hub):
 
 
 def single_execution_report(hub):
-    return {'subtasks': [deepcopy(batch['receipt']) for batch in
-            getattr(hub, 'single_a_execution_ledger', {}).get('batches', [])],
+    batches = getattr(hub, 'single_a_execution_ledger', {}).get('batches', [])
+    report = {'subtasks': [deepcopy(batch['receipt']) for batch in batches],
         'a_execution_requests': getattr(hub, 'single_a_requests', 0),
         'a_execution_tool_calls': getattr(hub, 'single_a_tool_calls', 0),
         'tool_format_invalid_replies': getattr(hub, 'single_a_format_rejections', 0),
@@ -1842,6 +2343,15 @@ def single_execution_report(hub):
         'execution_ledger_file': ('single_a/execution_ledger.json'
             if hasattr(hub, 'single_a_execution_ledger') else None),
         **({'execution_budgets': single_budget(hub)} if hasattr(hub, 'single_a_budget_limits') else {})}
+    if hasattr(hub, 'single_a_async_history'):
+        continued = [batch for batch in batches if batch.get('program_submission') is not None
+            and not (isinstance(batch.get('dispatch_origin'), dict)
+                and batch['dispatch_origin'].get('kind') == 'experimental_local_recovery')]
+        report['async_planning'] = {**hub.single_a_async_history,
+            'program_continuations': len(continued),
+            'program_continuations_completed': sum(batch['receipt'].get('commands_completed') is True
+                                                   for batch in continued)}
+    return report
 
 
 def prepare_actions(executor, artifacts, answer):
@@ -1849,8 +2359,8 @@ def prepare_actions(executor, artifacts, answer):
     if answer['source_step'] != hub.robot.steps:
         raise ValueError('source_step is stale; read current.json')
     description, _ = hub.observe()
-    steps, selections, packets, views = [], [], [], []
-    for action in answer['actions']:
+    steps, selections, packets, views, source_steps = [], [], [], [], []
+    for action_index, action in enumerate(answer['actions']):
         step = {key: deepcopy(value) for key, value in action.items() if key != 'selection'}
         step['camera'] = 'agentview'
         if step['primitive'] == 'set_gripper':
@@ -1858,8 +2368,30 @@ def prepare_actions(executor, artifacts, answer):
         reference = step.get('reference_target_id', step['target_id'])
         packet = artifacts.packet(description, reference)
         if step['primitive'] == 'move':
-            for point in action['selection']['waypoints']:
-                evidence = artifacts.validate_point(point, reference)
+            if 'grasp_pose_slack' in step:
+                from .grasp_repair import validate_grasp_move
+                following = answer['actions'][action_index + 1:action_index + 2]
+                validate_grasp_move(action, following[0] if following else None)
+            if 'linear_push' in step:
+                from .linear_push import validate_push_seating, validate_push_waypoint
+                validate_push_waypoint(step, action['selection']['waypoints'])
+                prior = answer['actions'][action_index - 1] if action_index else None
+                validate_push_seating(action, prior)
+            if step.get('endpoint_slack'):
+                indices = [entry['waypoint_index'] for entry in step['endpoint_slack']]
+                if (step.get('allow_local_detour') is not True or len(set(indices)) != len(indices)
+                        or max(indices) >= len(action['selection']['waypoints'])):
+                    raise ValueError('endpoint_slack requires distinct existing waypoint indices in an authorized move')
+            for point_index, point in enumerate(action['selection']['waypoints']):
+                try:
+                    evidence = artifacts.validate_point(point, reference, request_step=description['source_step'])
+                except ValueError as exc:
+                    anchor = point['anchor']
+                    source = anchor.get('view_id') or anchor.get('observation_id') or anchor['kind']
+                    pixel = f", pixel {anchor['pixel_xy']}" if 'pixel_xy' in anchor else ''
+                    raise ValueError(f'actions/{action_index}/selection/waypoints/{point_index} '
+                                     f'({source}{pixel}): {exc}') from exc
+                source_steps.append(evidence['source_step'])
                 if evidence.get('retained_cloud_point_binding'):
                     packet.setdefault('retained_cloud_point_bindings', []).append(
                         evidence['retained_cloud_point_binding'])
@@ -1869,16 +2401,16 @@ def prepare_actions(executor, artifacts, answer):
         'hard_constraints': [], 'preferences': [], 'expected_effects': [], 'object_goals': []}
     stage = expand_stage(plan, selections, [{'kind': 'always'} for _ in steps], packets, views,
         description['source_step'], description['observation_id'])
+    source_steps = iter(source_steps)
     for index, step in enumerate(stage['plan']['steps']):
         if step['primitive'] == 'move':
-            evidence = artifacts.validate_point(stage['selections'][index], step['reference_target_id'],
-                request_step=description['source_step'])
-            stage['locations'][index]['grounding_source_step'] = evidence['source_step']
+            stage['locations'][index]['grounding_source_step'] = next(source_steps)
     return plan, stage
 
 
 def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, max_points=6,
-                     max_tool_calls=100, max_invalid_replies=4, async_planning=False):
+                     max_tool_calls=100, max_invalid_replies=4, async_planning=False,
+                     experimental_recovery=None, experimental_effect_reviewer=None, experimental_t2=None):
     from .agent import transcript_copy
     from .planning import save_planning_history
     from .stage_context import EPISODE_INSTRUCTIONS
@@ -1890,17 +2422,23 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
     hub.single_a_requests = hub.single_a_tool_calls = hub.single_a_batches = 0
     hub.single_a_invalid_replies = 0
     hub.single_a_format_rejections = hub.single_a_binding_rejections = 0
-    async_records = []; async_decisions = []; continuation_checks = []; consumed_candidates = set()
+    consumed_candidates = set()
+    history = hub.single_a_async_history = {'enabled': async_planning, 'requests': [],
+        'preparation_decisions': [], 'continuation_checks': [],
+        'scope': 'Same A; normal sketches continue directly. Actual failures return to A; terminal proposals use actual feedback. Overlap is not measured speedup.'}
     def terminal(status, **fields):
-        return {**single_execution_report(hub), 'status': status, **fields,
-            'async_planning': {'enabled': async_planning, 'requests': async_records,
-                'preparation_decisions': async_decisions, 'continuation_checks': continuation_checks,
-                'program_continuations': len(consumed_candidates),
-                'scope': 'Same A; normal sketches continue directly. Actual failures return to A; terminal proposals use actual feedback. Overlap is not measured speedup.'}}
+        return {**single_execution_report(hub), 'status': status, **fields}
     artifacts = EpisodeArtifacts(hub, handoff)
     hub.single_a_artifacts = artifacts
     artifacts.inherit_shown_native_images(messages)
     executor = DirectExecutor(hub, handoff, artifacts)
+    if experimental_t2 is not None:
+        if experimental_recovery is not None or experimental_effect_reviewer is not None:
+            raise ValueError('Unified T2 cannot be combined with legacy recovery callbacks')
+        executor.experimental_t2=experimental_t2
+        executor.experimental_effect_reviewer=experimental_t2.effect_review
+    elif experimental_effect_reviewer is not None:
+        executor.experimental_effect_reviewer=experimental_effect_reviewer
     initial = artifacts.prepare()
     from .stage_context import archived_messages
     artifacts.files.publish('acquisition/history.json', value={
@@ -1926,7 +2464,8 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
             for entry in artifacts.files.entries.values() if entry.get('kind') == 'native_rgb'],
         'native_observations_folder':'observations', 'scene_catalog_file':'scene.json',
         'scope':'Raw acquisition telemetry is historical. All native images and full source data remain readable; no camera motion.'})
-    prompt = (hub.project_root/'prompts/task_single.md').read_text()
+    prompt = task_instructions(hub.project_root,
+        local_transit_detours=getattr(hub, 'local_transit_detours', False))
     permanent = EPISODE_INSTRUCTIONS+'\n'+prompt
     if not any(message.get('role') == 'system' and isinstance(message.get('content'), str)
             and message['content'].startswith(permanent) for message in messages):
@@ -1943,7 +2482,8 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
             'instruction':'Distinct supplemental wrist views before reset, not current outcomes. '
                 'All other acquisition images/numeric telemetry remain in acquisition/index.json and observations/.'})}, *evidence]})
     messages.extend(artifacts.feedback_messages())
-    tools = tools_for({item['object_id'] for item in handoff['objects']}, max_points)
+    tools = tools_for({item['object_id'] for item in handoff['objects']}, max_points,
+        local_transit_detours=getattr(hub, 'local_transit_detours', False))
     from .async_planning import (draft_tool, draft_context_start, execute_overlapped,
         continuation_snapshot, check_continuation)
     draft_schema = draft_tool(tools[0]['function']['parameters'])
@@ -1988,7 +2528,7 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                     program_dispatch = {'candidate_id': pending_candidate['candidate_id'],
                         'authorization': 'conditional_draft', 'continuation_check': deepcopy(gate),
                         'model_request_issued_for_dispatch': False}
-            continuation_checks.append(gate)
+            history['continuation_checks'].append(gate)
             artifacts.files.publish('sketch/continuation_check.json', value=gate)
             hub.emit({'event': 'async_continuation_checked', **gate})
             messages.append({'role': 'user', 'content': json.dumps({'phase': 'async_continuation_check', **gate})})
@@ -1997,13 +2537,13 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                 retire_candidate(pending_candidate, 'program_check_failed')
                 pending_candidate = None
             elif pending_candidate['status'] == 'finish_review':
-                hub.async_recovery_candidate = deepcopy(pending_candidate)
                 retire_candidate(pending_candidate, 'terminal_proposal_actual_result')
                 messages.append({'role': 'user', 'content': json.dumps({
                     'phase': 'async_terminal_actual', 'source_step': hub.robot.steps,
                     'candidate_id': pending_candidate['candidate_id'],
-                    'instruction': 'This was only your proposal to end after the executing sketch. '
-                        'Use the latest ACTUAL feedback to finish if satisfied or repair if needed. '
+                    'instruction': 'No additional motion was drafted before this feedback. '
+                        'Use the latest actual images and measurements to assess every goal. Finish if '
+                        'satisfied, or plan the remaining work. Cite a current outcome image for success. '
                         'All normal tools are available. Do not invent a settling wait for another review.'})})
                 pending_candidate = None
         if program_dispatch is not None:
@@ -2045,6 +2585,8 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
             if not calls:
                 # Some compatible providers use a JSON tool envelope instead of native tool calls.
                 try:
+                    if response.get('native_tools_only'):
+                        raise ValueError('Native tool call required')
                     value = json.loads(response['message'].get('content') or '')
                     if 'actions' in value:
                         name, arguments = 'execute_actions', value
@@ -2055,7 +2597,8 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                     messages.append({'role': 'user', 'content': 'Use one of the supplied tools; no robot action was executed.'})
                     artifacts.record_rejected_attempt(request_turn=turn, request_source_step=request_step,
                         name=None, arguments=response['message'].get('content'),
-                        result={'error_kind': 'tool_format', 'error': 'No valid tool call or JSON envelope'},
+                        result={'error_kind': 'tool_format', 'error': ('Native tool call required'
+                            if response.get('native_tools_only') else 'No valid tool call or JSON envelope')},
                         assessment_committed=False)
                     invalid += 1
                     hub.single_a_invalid_replies = invalid
@@ -2129,7 +2672,7 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                         decision = {'batch': batches+1, 'source_step': hub.robot.steps,
                             'request_started': can_prepare,
                             'reason': 'every_segment' if can_prepare else 'budget_reserved_for_next_actual_request'}
-                        async_decisions.append(decision)
+                        history['preparation_decisions'].append(decision)
                         hub.emit({'event': 'async_preparation_decision', **decision})
                     draft_error = None
                     try:
@@ -2138,7 +2681,7 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                             receipt, pending_candidate, entry, draft_error = execute_overlapped(
                                 hub, client, messages, draft_schema, call, original_submission, batches+1,
                                 lambda: execute_sketch(hub, executor, plan, batches, frozen_binding=stage))
-                            async_records.append(entry)
+                            history['requests'].append(entry)
                             if pending_candidate is not None:
                                 artifacts.files.publish('sketch/prepared_next.json', value={
                                     'candidate': pending_candidate, 'pending': True,
@@ -2151,16 +2694,11 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                     batches += 1; acted = True
                     artifacts.finish_execution(receipt)
                     hub.previous_stage_receipt = receipt
-                    if draft_error is not None:
-                        from .agent import RejectedResponse
-                        if not isinstance(draft_error, RejectedResponse):
-                            artifacts.current(executor, folder/'actual')
-                            save_planning_history(hub.run, messages)
-                            raise draft_error
                     if not receipt.get('commands_completed'):
                         hub.episode_state.remember_route_failure(previous_stage_outcome(receipt))
+                    from .effect_acceptance import unresolved_motion_failure
                     for item in receipt.get('steps', []):
-                        if item.get('result', {}).get('converged') is False:
+                        if item.get('result', {}).get('converged') is False and unresolved_motion_failure(item,receipt):
                             goal = item['result'].get('continuation_goal') or item.get('parameters', {})
                             if 'position' in goal and 'quaternion_xyzw' in goal:
                                 hub.single_last_motion_failure = {'failure_stage': 'motion', 'executed': True,
@@ -2169,6 +2707,12 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                     hub.emit({'event': 'single_a_actions_finished', 'batch': batches,
                         'dispatch_origin': 'program_continuation' if program_dispatch is not None else 'model_tool',
                         'source_step': hub.robot.steps, 'commands_completed': receipt.get('commands_completed')})
+                    if draft_error is not None:
+                        from .agent import RejectedResponse
+                        if not isinstance(draft_error, RejectedResponse):
+                            artifacts.current(executor, folder/'actual')
+                            save_planning_history(hub.run, messages)
+                            raise draft_error
                 elif name == 'list_dir':
                     result = artifacts.files.list_dir(**arguments)
                 elif name == 'read_text_file':
@@ -2228,6 +2772,9 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                 presented = working_current(result)
             elif name == 'read_image' and result.get('kind') == 'point_cloud_projection':
                 presented = working_cloud_record(result)
+            elif name == 'execute_actions' and result.get('binding_failure'):
+                from .task_execution import working_binding_failure
+                presented = {**result, 'binding_failure': working_binding_failure(result)}
             presented = {**presented, 'execution_budgets': single_budget(hub)}
             if call.get('id') and not early_tool_receipt:
                 messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(presented, ensure_ascii=False)})
@@ -2260,6 +2807,47 @@ def run_single_agent(hub, client, messages, handoff, *, max_turns, max_batches, 
                 window.register_source(messages)
             prepared_failure = (artifacts.prepare_failure_geometry(stage, receipt)
                 if acted and not receipt.get('commands_completed') else None)
+            # Explicit in-process experiment only. The normal single-A path has
+            # no recovery backend. Parent receipt/draft cancellation are already
+            # complete; a backend must record a separate standard child batch.
+            if (experimental_recovery is not None and acted and not receipt.get('commands_completed')
+                    and batches < max_batches):
+                from .motion_record import record_digest, source_state
+                parent_hash = record_digest(receipt)
+                boundary = source_state(hub.robot.state())
+                ledger_count = len(artifacts.ledger['batches'])
+                parent_record = artifacts.ledger['batches'][-1]
+                parent_record_hash = record_digest(parent_record)
+                callback_receipt = deepcopy(receipt)
+                child = experimental_recovery(hub=hub, grounder=executor, artifacts=artifacts,
+                    parent_plan=deepcopy(plan), parent_stage=deepcopy(stage), parent_receipt=callback_receipt,
+                    batch=batches+1)
+                if (record_digest(receipt) != parent_hash or record_digest(callback_receipt) != parent_hash
+                        or record_digest(parent_record) != parent_record_hash):
+                    raise RuntimeError('Experimental recovery changed its failed parent receipt')
+                if child is None:
+                    if (source_state(hub.robot.state()) != boundary or hub.single_a_batches != batches
+                            or len(artifacts.ledger['batches']) != ledger_count):
+                        raise RuntimeError('Experimental recovery advanced without a child receipt')
+                else:
+                    batches += 1
+                    receipt, stage, plan = child['receipt'], child['stage'], child['plan']
+                    child_record = artifacts.ledger['batches'][-1]
+                    if (hub.single_a_batches != batches or receipt['source_step'] != hub.robot.steps
+                            or len(artifacts.ledger['batches']) != ledger_count+1
+                            or child_record.get('batch') != batches or child_record.get('status') != 'finished'
+                            or child_record.get('receipt') != receipt
+                            or child_record.get('dispatch_origin', {}).get('kind') != 'experimental_local_recovery'):
+                        raise RuntimeError('Experimental child ledger or actual boundary mismatch')
+                    hub.previous_stage_receipt = receipt
+                    messages.append({'role':'user', 'content':json.dumps({
+                        'phase':'experimental_local_recovery', 'parent_receipt_sha256':parent_hash,
+                        'result':public(receipt)}, ensure_ascii=False)})
+                    artifacts.current(executor, folder/'after_experimental_recovery')
+                    if window is not None:
+                        window.register_source(messages)
+                    prepared_failure = (artifacts.prepare_failure_geometry(stage, receipt)
+                        if not receipt.get('commands_completed') else None)
             # Assessment declarations already invalidate old world anchors.
             # They are not requests to rigid-register every changed object
             # after the new sketch; current native/pad/EEF recovery stays usable.

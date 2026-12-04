@@ -1,4 +1,4 @@
-"""Five calibrated table views before any agent request, without object GT.
+"""Calibrated table views before any agent request, without object GT.
 
 The table centre is the centre of an observed display rectangle. View coverage
 concerns measured surfaces only; no unseen backside or complete scene is certified.
@@ -127,8 +127,8 @@ def _capture(hub):
         return {'observation_id':identity,'source_step':frame['step']},_native_pictures(hub,identity),str(exc)
 
 
-def run_table_scan(hub,*,max_ik_candidates=6):
-    """Check fixed initial camera proposals against each actual state and new surfaces."""
+def run_table_scan(hub, *, max_ik_candidates=6, adaptive=False):
+    """Use fixed directions or re-rank them with newly measured table surfaces."""
     from .observed_clearance import ObservedClearance
     from .kinematics import IKError
     from .tools import public
@@ -137,7 +137,8 @@ def run_table_scan(hub,*,max_ik_candidates=6):
     begin=time.perf_counter();initial_step=hub.robot.steps
     folder=Path(hub.run)/'table_scan';folder.mkdir(parents=True,exist_ok=True)
     index=len(list(folder.glob('scan_*.json')));diagnostic=folder/f'scan_{index:03d}.json'
-    summary={'status':'completed','source_step':initial_step,'request_source_step':initial_step,
+    summary={'status':'completed','strategy':'adaptive' if adaptive else 'fixed',
+        'source_step':initial_step,'request_source_step':initial_step,
         'attempts':[],'captured_views':0,'observation_ids':[],'sources':[],'geometry_updates':[],
         'max_ik_candidates':int(max_ik_candidates),'diagnostic_file':str(diagnostic),
         'agent_requests':0,'object_gt_used':False,'full_scene_native_history_preserved':True,
@@ -188,13 +189,27 @@ def run_table_scan(hub,*,max_ik_candidates=6):
         summary.update(status='initial_geometry_unavailable',error=f'{type(exc).__name__}: {exc}')
         summary['attempts']=[{'target':{'target_id':'table_'+name},'status':'skipped_geometry_unavailable'} for name in DIRECTIONS]
         save();hub.emit({'event':'table_scan_finished',**public(summary)});return public(summary),pictures
-    for slot,name in enumerate(DIRECTIONS):
+    remaining = dict(candidates_by_direction)
+    for slot, fixed_direction in enumerate(DIRECTIONS[:4] if adaptive else DIRECTIONS):
+        state = hub.robot.state()
+        if adaptive:
+            from .table_view_selection import rank_views
+            candidates, gain = rank_views(remaining, clearance.points, geometry, clearance.source_frames,
+                state, hub.observations[identity]['robot0_eye_in_hand'])
+            if not candidates:
+                summary['adaptive_stop'] = {'reason': 'low_predicted_gain', **gain}
+                break
+            name = candidates[0]['direction']
+        else:
+            name = fixed_direction
+            candidates = candidates_by_direction[name]
         attempt={'target':{'target_id':'table_'+name},'source_step':hub.robot.steps,'checks':[],'move_called':False}
-        summary['attempts'].append(attempt);stop=False
+        if adaptive:
+            attempt['adaptive_gain'] = gain
+        summary['attempts'].append(attempt);stop=False;chosen=None
         try:
-            state=hub.robot.state();candidates=candidates_by_direction[name]
             attempt.update(geometry=planning_geometry,observed_geometry=geometry,candidates=candidates,
-                planning_reference_source_step=initial['step']);chosen=None
+                planning_reference_source_step=initial['step'])
             for candidate_index,candidate in enumerate(candidates[:max_ik_candidates]):
                 checked=time.perf_counter()
                 try:
@@ -210,8 +225,15 @@ def run_table_scan(hub,*,max_ik_candidates=6):
                 except (ValueError, IKError) as exc:
                     attempt['checks'].append({'candidate_index':candidate_index,'accepted':False,
                         'error':str(exc),'wall_s':time.perf_counter()-checked})
-            if chosen is None:attempt['status']='skipped_no_checked_view'
+            if chosen is None:
+                attempt['status']='skipped_no_checked_view'
+                if adaptive:
+                    summary['adaptive_stop'] = {'reason': 'no_checked_view', **gain}
             else:
+                if adaptive:
+                    name = chosen['direction']
+                    remaining.pop(name)
+                    attempt['target']['target_id'] = 'table_' + name
                 attempt.update(selected=chosen,checked_route=route,move_called=True)
                 hub.emit({'event':'table_scan_view_selected','target_id':'table_'+name,'candidate':chosen})
                 try:
@@ -231,9 +253,12 @@ def run_table_scan(hub,*,max_ik_candidates=6):
         hub.emit({'event':'table_scan_view_finished',**public(attempt)})
         if stop:
             summary['status']='stopped_after_view_failure'
-            summary['unattempted_directions']=list(DIRECTIONS[slot+1:])
+            summary['unattempted_directions']=list(remaining) if adaptive else list(DIRECTIONS[slot+1:])
         save()
-        if stop:break
-    if summary['status']=='completed' and summary['captured_views']<len(DIRECTIONS):summary['status']='completed_with_skipped_views'
+        if stop or (adaptive and chosen is None):break
+    if adaptive and summary['status'] == 'completed':
+        summary.setdefault('adaptive_stop', {'reason': 'view_budget'})
+    elif summary['status']=='completed' and summary['captured_views']<len(DIRECTIONS):
+        summary['status']='completed_with_skipped_views'
     save();hub.emit({'event':'table_scan_finished',**public(summary)})
     return public(summary),pictures

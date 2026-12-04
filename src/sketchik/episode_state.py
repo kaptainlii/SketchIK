@@ -76,6 +76,7 @@ class EpisodeState:
 
     def remember_route_failure(self, outcome):
         """Successful withdrawal is not a new contact or an erased failure."""
+        from .linear_push import motion_failed
         if outcome is not None:
             outcome=deepcopy(outcome)
             cutoff=self.data.get('route_contact_boundary_step',-1)
@@ -84,7 +85,7 @@ class EpisodeState:
             outcome['compile_rejections']=[item for item in outcome.get('compile_rejections',[])
                 if item.get('source_step',-1)>=cutoff]
         if not outcome or not (outcome.get('compile_rejections') or any(
-                move.get('converged') is False for move in outcome.get('motions',[]))):
+                motion_failed(move) for move in outcome.get('motions',[]))):
             return
         self.data['last_failed_stage_outcome']={**deepcopy(outcome),
             'validity_scope':'Historical failure under the retained contact hypothesis; not proof of current impossibility. Retained across successful retreat, retired by an actual gripper event or changed held relation.'}

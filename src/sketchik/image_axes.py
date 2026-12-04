@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 def annotate_world_axes(
-    rgb: np.ndarray, world_from_camera: np.ndarray, *, source_identity=None
+    rgb: np.ndarray, world_from_camera: np.ndarray, *, source_identity=None, compact=None
 ) -> tuple[np.ndarray, dict]:
     """Return an RGB copy and calibration metadata; do not resize the image.
 
@@ -36,9 +36,11 @@ def annotate_world_axes(
     if not np.isclose(np.linalg.det(rotation), 1.0, atol=1e-6, rtol=0):
         raise ValueError("world_from_camera rotation must be proper (det=+1)")
 
-    margin = min(8, min(height, width) // 16)
-    panel_width = min(280, width - 2 * margin)
-    panel_height = min(230, height - 2 * margin)
+    shorter_side = min(height, width)
+    margin = min(8, shorter_side // 16)
+    compact = shorter_side < 512 if compact is None else compact
+    panel_width = min(114, width // 2) if compact else min(280, width - 2 * margin)
+    panel_height = min(86, height // 2) if compact else min(230, height - 2 * margin)
     panel = Image.new("RGB", (panel_width, panel_height), (24, 29, 37))
     draw = ImageDraw.Draw(panel)
     font_size = max(8, min(13, panel_width // 20))
@@ -47,7 +49,7 @@ def annotate_world_axes(
     except OSError:
         font = ImageFont.load_default()
 
-    origin = np.array([panel_width / 2, panel_height * 0.43])
+    origin = np.array([panel_width / 2, panel_height * (0.62 if compact else 0.43)])
     arm_length = min(panel_width * 0.27, panel_height * 0.28)
     draw.text((6, 5), "WORLD +XYZ", fill="white", font=font)
     if source_identity is not None:
@@ -98,7 +100,8 @@ def annotate_world_axes(
                  tuple(base - normal * head / 2)], fill=color,
             )
             text_x = float(np.clip(endpoint[0] + 4, 0, panel_width - 23))
-            text_y = float(np.clip(endpoint[1] - font_size / 2, 22, panel_height - 67))
+            label_bottom = panel_height - (font_size + 1 if compact else 67)
+            text_y = float(np.clip(endpoint[1] - font_size / 2, 22, label_bottom))
             draw.text((text_x, text_y), label, fill=color, font=font)
         world_axes_camera[label] = direction.tolist()
         axes[label] = {
@@ -108,14 +111,15 @@ def annotate_world_axes(
         }
 
     # Fixed legend carries depth direction even if a projected arrow is tiny.
-    row_height = font_size + 2
-    legend_y = panel_height - 4 * row_height - 5
-    for index, (label, color) in enumerate(colors.items()):
-        relation = axes[label]["viewer_relation"]
-        draw.text((6, legend_y + index * row_height), f"{label}: {relation}",
-                  fill=color, font=font)
-    draw.text((6, panel_height - row_height - 3), "Direction only; no points/scale",
-              fill=(220, 220, 220), font=font)
+    if not compact:
+        row_height = font_size + 2
+        legend_y = panel_height - 4 * row_height - 5
+        for index, (label, color) in enumerate(colors.items()):
+            relation = axes[label]["viewer_relation"]
+            draw.text((6, legend_y + index * row_height), f"{label}: {relation}",
+                      fill=color, font=font)
+        draw.text((6, panel_height - row_height - 3), "Direction only; no points/scale",
+                  fill=(220, 220, 220), font=font)
 
     result = np.array(rgb, copy=True)
     result[margin:margin + panel_height, margin:margin + panel_width] = np.asarray(panel)
@@ -130,6 +134,7 @@ def annotate_world_axes(
         "compass_arm_length_px": arm_length,
         "panel_bounds_xyxy": [margin, margin, margin + panel_width, margin + panel_height],
         "annotation_pixels_not_surface": True,
+        "compact_compass": compact,
         "metric_scale": False,
         "image_size_wh": [width, height],
         "source_calibration": {

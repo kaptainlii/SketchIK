@@ -18,13 +18,18 @@ def _save_dimensions(path, data):
 
 
 def write_measurement(run, identity, measurement):
+    write_measurements(run, {identity: measurement})
+
+
+def write_measurements(run, measurements):
     path=Path(run)/'dimensions.json'
     data=json.loads(path.read_text()) if path.exists() else {'unit':'m','objects':{}}
-    record=data.setdefault('objects',{}).setdefault(identity,{})
-    record.update(measurement)
-    if measurement.get('dimensions_valid') is True:
-        for key in _INVALIDATION_KEYS:record.pop(key,None)
-    record['complete_dimensions_known']=False
+    for identity, measurement in measurements.items():
+        record=data.setdefault('objects',{}).setdefault(identity,{})
+        record.update(measurement)
+        if measurement.get('dimensions_valid') is True:
+            for key in _INVALIDATION_KEYS:record.pop(key,None)
+        record['complete_dimensions_known']=False
     _save_dimensions(path,data)
 
 
@@ -147,13 +152,19 @@ def horizontal_layer_summary(points, max_layers=6):
     from scipy.spatial import cKDTree
     distances,neighbors=cKDTree(points).query(points,k=24,distance_upper_bound=.016)
     horizontal=np.zeros(len(points),dtype=bool)
-    for index in range(len(points)):
-        adjacent=points[neighbors[index,np.isfinite(distances[index])]]
-        if len(adjacent)<12:continue
-        centred=adjacent-adjacent.mean(axis=0)
-        eigenvalues,eigenvectors=np.linalg.eigh(centred.T@centred)
-        if eigenvalues[1]<=0 or eigenvalues[0]/eigenvalues.sum()>=.1:continue
-        horizontal[index]=abs(eigenvectors[2,0])>=.98
+    counts = np.isfinite(distances).sum(axis=1)
+    # Equal-size neighborhoods use the same covariance and thresholds as the
+    # scalar calculation. Call the eigensolver in bounded batches.
+    for count in range(12, neighbors.shape[1] + 1):
+        rows = np.flatnonzero(counts == count)
+        for start in range(0, len(rows), 4096):
+            batch = rows[start:start + 4096]
+            adjacent = points[neighbors[batch, :count]]
+            centred = adjacent - adjacent.mean(axis=1, keepdims=True)
+            values, vectors = np.linalg.eigh(centred.swapaxes(1, 2) @ centred)
+            valid = values[:, 1] > 0
+            horizontal[batch[valid]] = ((values[valid, 0] / values[valid].sum(axis=1) < .1)
+                & (abs(vectors[valid, 2, 0]) >= .98))
     points=points[horizontal]
     if len(points)<64:return []
     bins,counts=np.unique(np.floor(points[:,2]/.003).astype(np.int64),return_counts=True)
@@ -188,6 +199,58 @@ def horizontal_layer_summary(points, max_layers=6):
     return [record for _,record in sorted(selected,key=lambda item:item[0])]
 
 
+def observed_surface_ranges(points, region, source_steps, *, kind, observation_id=None):
+    """Compact world bounds of measured hits in spatial cells near the operation."""
+    points = np.asarray(points, dtype=float)
+    low, high = np.asarray(region)
+    points = points[np.isfinite(points).all(axis=1) &
+        np.all((points >= low) & (points <= high), axis=1)]
+    cells = np.floor(points / .05).astype(np.int64)
+    # Group contiguous XYZ keys to reduce each cell once. Lexicographic order
+    # preserves the same tie break for cells equally far from the ROI centre.
+    order = np.lexsort(cells.T[::-1])
+    cells = cells[order]
+    edges = np.r_[0, np.flatnonzero(np.any(cells[1:] != cells[:-1], axis=1)) + 1, len(cells)]
+    supported = np.diff(edges) >= 3
+    if np.any(supported):
+        sorted_points = points[order]
+        lower = np.minimum.reduceat(sorted_points, edges[:-1], axis=0)[supported]
+        upper = np.maximum.reduceat(sorted_points, edges[:-1], axis=0)[supported]
+    else:
+        lower = upper = np.empty((0, 3))
+    midpoint = (lower + upper) / 2
+    order = np.argsort(np.linalg.norm(midpoint - (low + high) / 2, axis=1), kind='stable')
+    nearest = order[:32]
+    ranges = np.c_[np.floor(lower[nearest] * 1000), np.ceil(upper[nearest] * 1000)] / 1000
+    return {'kind': kind, 'observation_id': observation_id, 'source_steps': list(source_steps),
+        'region_world_m': np.stack([low, high]).tolist(),
+        'bounds_order': ['min_x', 'min_y', 'min_z', 'max_x', 'max_y', 'max_z'],
+        'sample_ranges_world_m': ranges.tolist(),
+        'status': 'visible_partial' if len(nearest) else 'no_supported_cells',
+        'omitted_supported_cells': len(lower) - len(nearest),
+        'scope': 'Measured surface hits near the operation, possibly including neighbours or the carried object. '
+            'Boxes do not fill surfaces or certify a clear route. Space between/behind them remains unknown.'}
+
+
+def update_operation_surface_ranges(run, description, points):
+    path = Path(run)/'dimensions.json'
+    if not path.exists():
+        return
+    data = json.loads(path.read_text())
+    observation_id = description['observation_id']
+    changed = False
+    for record in data['objects'].values():
+        earlier = record.get('initial_operation_surface_ranges')
+        if earlier is None or (record.get('current_operation_surface_ranges') or {}).get('observation_id') == observation_id:
+            continue
+        record['current_operation_surface_ranges'] = observed_surface_ranges(
+            points, earlier['region_world_m'], [description['source_step']],
+            kind='current_rgbd', observation_id=observation_id)
+        changed = True
+    if changed:
+        _save_dimensions(path, data)
+
+
 def dimension_context(run, identities, *, current_source_step=None):
     """Publish measurements without presenting an old world pose as current.
 
@@ -203,16 +266,43 @@ def dimension_context(run, identities, *, current_source_step=None):
         'observed_support_height_world_m','observed_upper_height_world_m',
         'cavity_clearance_verified','cavity_dimension_kind','complete_dimensions_known',
         'source_steps','scope','status','horizontal_layers','initial_observed_shape','current_observed_shape',
-        'horizontal_layer_source_steps','horizontal_layer_scope','horizontal_layer_geometry_group']
+        'horizontal_layer_source_steps','horizontal_layer_scope','horizontal_layer_geometry_group',
+        'initial_operation_surface_ranges','current_operation_surface_ranges','opening_measurement_status']
     objects={}
     for identity,value in data['objects'].items():
         if identity not in identities:continue
         current={key:value[key] for key in keys if key in value}
+        relations = value.get('observed_surface_relations')
+        if (relations and relations['candidates']
+                and current_source_step in (None, relations['source_step'])):
+            current['observed_surface_relations'] = relations
+        part = value.get('visible_part_surfaces')
+        if part is not None:
+            current_position = part['source_steps'] == [current_source_step]
+            if current_position or current_source_step is None:
+                current['visible_part_surfaces'] = {**part, 'current_coordinates': current_position}
+            else:
+                current['visible_part_surfaces'] = {'status': 'historical_part_coordinates',
+                    'current_coordinates': False, 'source_steps': part['source_steps'],
+                    'audit_path': part['audit_path']}
+        opening = value.get('opening_cross_sections')
+        if opening is not None:
+            from .opening_dimensions import SIDES
+            current['opening_cross_sections'] = {key: val for key, val in opening.items() if key != 'sections'}
+            current['opening_cross_sections'].update(current_coordinates=opening['source_steps'] == [current_source_step],
+                sections=[{**{key: section[key] for key in ('depth_range_m', 'width_m', 'height_m')},
+                    **{side+'_position_range_m': section[side]['position_range_m'] for side in SIDES if section[side]}}
+                    for section in opening['sections']])
         if value.get('dimensions_valid') is False:
             for key in _CARRIED_KEYS:current.pop(key,None)
             current.update({'object_dimensions_m':None,'dimensions_valid':False})
             current.update({key:value[key] for key in _INVALIDATION_KEYS if key in value})
         if current_source_step is not None:
+            ranges = value.get('current_operation_surface_ranges')
+            if ranges is not None and ranges['source_steps'] != [current_source_step]:
+                current.pop('current_operation_surface_ranges')
+            elif ranges is not None:
+                current.pop('initial_operation_surface_ranges', None)
             shape=value.get('current_observed_shape')
             if shape is not None and shape.get('source_steps') != [current_source_step]:
                 current['current_observed_shape']=None

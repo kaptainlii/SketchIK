@@ -21,6 +21,7 @@ def build_scene_catalog(hub):
     from .surface_evidence import summarize_horizontal_surfaces
     from .cloud_selection import write_views
     started=time.perf_counter()
+    image_size=getattr(hub.robot,'size',1024)
     table=json.loads((hub.run/'table_context/context.json').read_text())
     summary,labels,points,pixels,sids=table_components(table,hub.run/'table_context')
     folder=hub.run/'scene_catalog';folder.mkdir(exist_ok=True)
@@ -46,7 +47,7 @@ def build_scene_catalog(hub):
         for group in np.unique(groups[groups>0]):
             mask=groups==group
             if mask.sum()<8:continue
-            low=uv[mask].min(axis=0);high=uv[mask].max(axis=0)+2
+            low=uv[mask].min(axis=0);high=np.minimum(uv[mask].max(axis=0)+2,image_size)
             candidate_id=f"G{group}_{source['observation_id']}_{camera_short}"
             ref={'candidate_id':candidate_id,**source,'bounds_xyxy':[*low.tolist(),*high.tolist()],
                 'kind':'component_source','point_count':int(mask.sum()),'semantic_identity':'unconfirmed'}
@@ -91,13 +92,13 @@ def build_scene_catalog(hub):
         high = np.max([bounds[1] for bounds in raised_bounds], axis=0) + [.06,.06,.02]
         viewport = np.array(list(product(*zip(low, high))))
         detail_viewports = {'opposite': viewport, 'top': viewport}
-    views=write_views(table['point_cloud_file'],table['sources'],folder,'whole_scene',(1,-1,.8),
+    views=write_views(baseline,table['sources'],folder,'whole_scene',(1,-1,.8),
         role='all observed tabletop components, including non-task objects',selectable=False,
         group_ids=labels,directions=[
             ('overview',(1,-1,.8)),
             ('opposite',(-1,1,.8)),
             ('top',(0,0,1)),
-        ],viewports=detail_viewports)
+        ],viewports=detail_viewports,size=image_size)
     report={'source_step':hub.robot.steps,'source_steps':table['source_steps'],
         'table_height_m':table['observed_table_height_m'],'components':components,
         'candidates':candidates,'views':views,'all_components_retained':True,
@@ -198,8 +199,20 @@ def public_catalog(catalog,*,objects=(),journal=None):
         'staleness_policy':'Historical bounds are not updated poses. A shared group is uncertain if any bound part moved. Unbound objects may also have been bumped; use current RGB.'}
 
 
-def binding_schema(catalog):
+def binding_schema(catalog, *, allow_observation_sketches=False):
+    from .opening_dimensions import opening_source_schema
     text={'type':'string','minLength':1}
+    observations_by_camera = {}
+    for frame in catalog['table_sources']:
+        observations_by_camera.setdefault(frame['camera'], set()).add(frame['observation_id'])
+    valid_sources = [{'properties': {'camera': {'const': camera},
+                                    'observation_id': {'enum': sorted(ids)}}}
+                     for camera, ids in sorted(observations_by_camera.items())]
+    opening = opening_source_schema()
+    if valid_sources:
+        opening['anyOf'] = valid_sources
+    else:
+        opening['not'] = {}
     source=obj({'observation_id':{'enum':sorted({v['observation_id'] for v in catalog['table_sources']})},
         'camera':{'enum':['agentview','robot0_eye_in_hand']},
         'bounds_xyxy':{'type':'array','items':{'type':'integer','minimum':0,'maximum':1024},
@@ -207,9 +220,10 @@ def binding_schema(catalog):
     item=obj({'object_id':text,'component_ids':{'type':'array','items':{'enum':sorted(catalog['components'])},
         'uniqueItems':True},'source_regions':{'type':'array','items':source,'minItems':1,
             'description':'Optional coarse native-image regions only when G groups omit an essential part. Not contact points.'},'description':text,
+        'opening_reference':opening,
         'interactions':{'type':'array','items':text,'minItems':1},
         'shape_motion':{'enum':['rigid','articulated','unknown'],
-            'description':'Optional claim about this referenced point-set scope, not its name. rigid keeps shape and changes pose; articulated has relative part motion; omission is unknown.'},
+            'description':'Optional claim about every point in the selected groups and regions. Use rigid only when the selected points move together. A selection spanning parts that move relative to each other is articulated. Omission is unknown.'},
         'required_surfaces':{'type':'array','items':{'enum':['overall_shape','contact_surface','opening','interior_support']},
             'minItems':1,'uniqueItems':True},
         'missing_surfaces':{'type':'array','items':{'enum':['overall_shape','contact_surface','opening','interior_support']},
@@ -217,8 +231,12 @@ def binding_schema(catalog):
         ['object_id','component_ids','description','interactions','required_surfaces'])
     item['anyOf']=[{'properties':{'component_ids':{'minItems':1}}},
         {'required':['source_regions']}]
-    return obj({'source_step':{'const':catalog['source_step']},
-        'objects':{'type':'array','items':item,'minItems':1}},['source_step','objects'])
+    properties = {'source_step': {'const': catalog['source_step']},
+                  'objects': {'type': 'array', 'items': item, 'minItems': 1}}
+    if allow_observation_sketches:
+        properties['request_observation_sketches'] = {'type': 'boolean', 'description':
+            'Request an optional pre-manipulation camera sketch stage if you can improve a needed view by choosing its side.'}
+    return obj(properties, ['source_step','objects'])
 
 
 def bind_requirements(requirements,catalog):
@@ -259,6 +277,13 @@ def bind_requirements(requirements,catalog):
                 source.update(surface_role='overall_shape',visible_evidence=
                     'Program-projected source of '+key+'; semantic operation surface awaits A confirmation.')
                 if source not in sources:sources.append(source)
+        if 'opening_reference' in item:
+            ref = item['opening_reference']
+            if not any((source['observation_id'], source['camera']) ==
+                    (ref['observation_id'], ref['camera']) for source in catalog['table_sources']):
+                raise ValueError('Opening reference must use an actual baseline RGB-D source')
+            sources.append({**deepcopy(ref), 'surface_role': 'opening',
+                'visible_evidence': 'A-labelled visible rim from the baseline acquisition'})
         if not sources:raise ValueError('Selected component has no recorded RGB-D source')
         objects.append({'object_id':item['object_id'],'description':item['description'],
             'shape_motion':item.get('shape_motion','unknown'),

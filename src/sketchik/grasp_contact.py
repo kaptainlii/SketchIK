@@ -18,6 +18,9 @@ def assess_initial_contact(before, after):
     if not before.get('available') or not after.get('available'):
         return {**result, 'reason': 'Current calibrated pad/depth evidence is unavailable.'}
     if after['near_pad_surface_samples']:
+        if after['jaw_gap_m'] <= .003 and after.get('between_pad_surface_samples') == 0:
+            return {**result, 'reason': 'The jaw nearly closed and the visible surfaces are outside '
+                'the space between the pads. Actual contact remains unknown.'}
         return {**result, 'status': 'contact_geometry_supported',
             'reason': 'Current non-robot surfaces reach the measured pad contact zone; '
                 'their identity, friction and attachment remain unverified.'}
@@ -87,7 +90,7 @@ def _observe_pads(ik, clearance, state, frames):
     if zone is None:
         return {'available': False}
     low, high = zone
-    count = 0
+    count = interior_count = 0
     camera_counts = []
     for frame in frames:
         xyz, _, _ = frame_points(frame)
@@ -96,11 +99,17 @@ def _observe_pads(ik, clearance, state, frames):
         points = xyz[nearby]
         # Remove known robot surfaces only. A cabinet ROI is never promoted to
         # an object template, and surface presence is not semantic identity.
-        keep = clearance.non_robot_mask(points, state, margin=.001) if len(points) else []
-        samples = int(np.count_nonzero(keep))
+        if len(points):
+            keep = clearance.non_robot_mask(points, state, margin=.001)
+            observed = local[nearby][keep]
+            inside = int(np.count_nonzero(np.all((observed >= low) & (observed <= high), axis=1)))
+            samples = len(observed)
+        else:
+            inside = samples = 0
+        interior_count += inside
         count += samples
         camera_counts.append({'camera': frame.get('camera'), 'source_step': frame['step'],
-            'near_pad_non_robot_samples': samples})
+            'near_pad_non_robot_samples': samples, 'between_pad_non_robot_samples': inside})
     # Inset from the known pads to avoid treating their own measured surfaces
     # as free space. Every probe retains its native camera visibility test.
     inset = np.minimum((high-low)/4, .002)
@@ -110,7 +119,8 @@ def _observe_pads(ik, clearance, state, frames):
     return {'available': True, 'source_step': state['step'],
         'jaw_gap_m': geometry['current_inner_jaw_gap_m'],
         'pad_zone_eef_tool_m': [low.tolist(), high.tolist()],
-        'near_pad_surface_samples': count, 'surface_cameras': camera_counts,
+        'near_pad_surface_samples': count, 'between_pad_surface_samples': interior_count,
+        'surface_cameras': camera_counts,
         'visible_free_fraction': fraction, 'visibility_cameras': visibility,
         'probe_count': len(local_probes)}
 
@@ -136,3 +146,50 @@ def inspect_initial_contact(ik, before_state, before_frames, after_state, after_
     finally:
         ik.data.qpos[:] = saved
         ik.fk(saved[ik.q_index])
+
+
+def stationary_lift_evidence(clearance, local_points, closed, lifted, before, after):
+    """Find the retained surface still visible at its pre-lift location."""
+    from scipy.spatial.transform import Rotation
+
+    if (before['step'] != closed['step'] or after['step'] != lifted['step']
+            or not np.array_equal(before['K'], after['K'])
+            or not np.array_equal(before['world_from_camera'], after['world_from_camera'])
+            or before['depth_m'].shape != after['depth_m'].shape):
+        return None
+    old_pose, new_pose = Rotation.from_quat([closed['quaternion_xyzw'], lifted['quaternion_xyzw']])
+    old = old_pose.apply(local_points) + closed['position']
+    new = new_pose.apply(local_points) + lifted['position']
+    # Only use samples that the hypothesized lift would visibly raise.
+    transform, intrinsics = before['world_from_camera'], before['K']
+    points = (old[new[:, 2] - old[:, 2] >= .018] - transform[:3, 3]) @ transform[:3, :3]
+    points = points[points[:, 2] > .04]
+    projected = points @ intrinsics.T
+    uv = np.rint(projected[:, :2] / projected[:, 2, None]).astype(int)
+    h, w = before['depth_m'].shape
+    inside = np.all((uv >= 0) & (uv < [w, h]), axis=1)
+    x, y = uv[inside].T
+    a, b = before['depth_m'][y, x], after['depth_m'][y, x]
+    matches = np.isfinite(a) & np.isfinite(b) & (a > 0.) & (b > 0.) & (abs(a - points[inside, 2]) <= .008)
+    y, x = np.divmod(np.unique(y[matches] * w + x[matches]), w)
+    if len(x) < 64:
+        return None
+    rays = np.c_[x, y, np.ones(len(x))] @ np.linalg.inv(intrinsics).T
+    depth0, depth1 = before['depth_m'][y, x], after['depth_m'][y, x]
+    world0 = (rays * depth0[:, None]) @ transform[:3, :3].T + transform[:3, 3]
+    world1 = (rays * depth1[:, None]) @ transform[:3, :3].T + transform[:3, 3]
+    non_robot = (clearance.non_robot_mask(world0, closed, margin=.001)
+                 & clearance.non_robot_mask(world1, lifted, margin=.001))
+    colour_change = np.abs(before['rgb'][y, x].astype(int) - after['rgb'][y, x].astype(int)).max(axis=1)
+    unchanged = non_robot & (abs(depth0 - depth1) <= .0025) & (colour_change <= 12)
+    tested, count = int(non_robot.sum()), int(unchanged.sum())
+    if count < 64 or count < .8 * tested:
+        return None
+    extent = np.ptp(world0[unchanged], axis=0)
+    if np.count_nonzero(extent >= .020) < 2:
+        return None
+    return {'close_step': closed['step'], 'source_step': lifted['step'], 'camera': before['camera'],
+            'testable_close_surface_pixels': tested, 'stationary_surface_pixels': count,
+            'stationary_surface_extent_world_m': extent.tolist(),
+            'actual_hand_rise_m': lifted['position'][2] - closed['position'][2],
+            'holding_certified': False}

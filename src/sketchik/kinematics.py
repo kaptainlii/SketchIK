@@ -67,6 +67,7 @@ class RobotIK:
         if len(joints) != 7 or any(self.model.jnt_type[j] != mujoco.mjtJoint.mjJNT_HINGE for j in joints):
             raise ValueError("This version supports the seven-hinge Panda arm")
         self.q_index = self.model.jnt_qposadr[joints]
+        self.dof_index = self.model.jnt_dofadr[joints]
         self.limits = self.model.jnt_range[joints].copy()
         self.site_id = self.model.site(site_name).id
         self.lower = self.limits[:, 0] + 1e-5
@@ -76,6 +77,9 @@ class RobotIK:
         q = vector(q, 7, "q")
         self.data.qpos[self.q_index] = q
         mujoco.mj_fwdPosition(self.model, self.data)
+        return self._site_pose()
+
+    def _site_pose(self):
         return (self.data.site_xpos[self.site_id].copy(),
                 self.data.site_xmat[self.site_id].reshape(3, 3).copy())
 
@@ -92,6 +96,19 @@ class RobotIK:
         finally:
             self._recovery_deadline = previous
 
+    @contextmanager
+    def limit_search(self, timeout_s):
+        """Bound IK using the robot Jacobian without changing its seed order."""
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError('IK timeout must be finite and positive')
+        previous = getattr(self, '_search_deadline', None)
+        deadline = time.perf_counter() + timeout_s
+        self._search_deadline = min(previous, deadline) if previous is not None else deadline
+        try:
+            yield self
+        finally:
+            self._search_deadline = previous
+
     def solve(self, position, quat_xyzw, seed):
         target = vector(position, 3, "position")
         target_r = Rotation.from_quat(quaternion(quat_xyzw))
@@ -99,19 +116,52 @@ class RobotIK:
         if np.any(seed < self.limits[:, 0]) or np.any(seed > self.limits[:, 1]):
             raise IKError("Measured seed is outside joint limits")
         start = time.perf_counter()
-        deadline = getattr(self, '_recovery_deadline', None)
+        recovery_deadline = getattr(self, '_recovery_deadline', None)
+        deadline = min((value for value in (recovery_deadline, getattr(self, '_search_deadline', None))
+                        if value is not None), default=None)
         # Weak regularization resolves the redundant seventh joint near the seed.
         # Full SO(3) error is used; no Euler component is silently discarded.
-        def residual(q):
+        def pose_error(q):
             if deadline is not None and time.perf_counter() >= deadline:
-                raise IKError('Bounded alternative-seed IK search exhausted its time budget')
-            p, r = self.fk(q)
-            return np.r_[p - target, 0.15 * (target_r * Rotation.from_matrix(r).inv()).as_rotvec(),
-                         1e-5 * (q - seed)]
+                message = 'Bounded alternative-seed IK search' if recovery_deadline is not None else 'Bounded IK search'
+                raise IKError(message + ' exhausted its time budget')
+            # The optimizer needs the tool transform at each trial configuration.
+            self.data.qpos[self.q_index] = vector(q, 7, "q")
+            mujoco.mj_kinematics(self.model, self.data)
+            p, r = self._site_pose()
+            return p - target, (target_r * Rotation.from_matrix(r).inv()).as_rotvec()
+
+        def residual(q):
+            delta, turn = pose_error(q)
+            return np.r_[delta, .15 * turn, 1e-5 * (q - seed)]
+
+        jacobian = '2-point'
+        if deadline is not None:
+            translation_jac = np.empty((3, self.model.nv))
+            rotation_jac = np.empty_like(translation_jac)
+            identity = np.eye(3)
+            regularization = 1e-5 * np.eye(len(self.dof_index))
+
+            def pose_jacobian(q):
+                _, turn = pose_error(q)
+                angle = np.linalg.norm(turn)
+                x, y, z = turn
+                cross = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
+                squared = angle**2
+                # Inverse right Jacobian of the SO(3) log used by the residual.
+                factor = (1 / 12 + squared / 720 if angle < 1e-4
+                          else (1 - .5 * angle / np.tan(.5 * angle)) / squared)
+                right_log = identity + .5 * cross + factor * (cross @ cross)
+                mujoco.mj_comPos(self.model, self.data)
+                mujoco.mj_jacSite(self.model, self.data, translation_jac, rotation_jac, self.site_id)
+                return np.vstack((translation_jac[:, self.dof_index],
+                    -.15 * right_log @ rotation_jac[:, self.dof_index], regularization))
+
+            jacobian = pose_jacobian
         candidates = [seed, seed + np.array([0, .12, 0, -.12, 0, .12, 0]),
                       seed + np.array([.12, -.12, .12, 0, -.12, 0, 0]),
                       (self.lower + self.upper) / 2]
-        if deadline is not None:
+        if recovery_deadline is not None:
             alternatives = []
             for joint in (0, 2, 4):
                 for sign in (-1., 1.):
@@ -124,9 +174,13 @@ class RobotIK:
         total = 0
         best_error = None
         for candidate in candidates:
-            result = least_squares(residual, np.clip(candidate, self.lower, self.upper),
-                                   bounds=(self.lower, self.upper), max_nfev=120,
-                                   ftol=1e-9, xtol=1e-9, gtol=1e-9)
+            try:
+                result = least_squares(residual, np.clip(candidate, self.lower, self.upper),
+                                       bounds=(self.lower, self.upper), max_nfev=120,
+                                       ftol=1e-9, xtol=1e-9, gtol=1e-9, jac=jacobian)
+            except Exception:
+                mujoco.mj_fwdPosition(self.model, self.data)
+                raise
             total += result.nfev
             p, r = self.fk(result.x)
             pe = float(np.linalg.norm(p - target))
@@ -149,13 +203,36 @@ class RobotIK:
             raise IKError("Requested segment exceeds first-version planning bound")
         slerp = Slerp([0., 1.], rotations)
         solutions = []
-        for i in range(1, count + 1):
-            fraction = i / count
-            sol = self.solve(p0 + fraction * (p1 - p0), slerp(fraction).as_quat(), q)
-            if np.max(np.abs(sol.q - q)) > .4:
-                raise IKError("Discontinuous IK branch; no trajectory dispatched")
-            solutions.append(sol)
-            q = sol.q
+
+        def failure_pose(position, orientation, start, end):
+            return {'path_fraction': end, 'last_solved_fraction': start,
+                'position_world_m': position.tolist(), 'quaternion_xyzw': orientation.tolist()}
+
+        def advance(seed, start, end, refinements):
+            position = p0 + end * (p1 - p0)
+            orientation = slerp(end).as_quat()
+            try:
+                sol = self.solve(position, orientation, seed)
+            except IKError as error:
+                error.path_failure = failure_pose(position, orientation, start, end)
+                raise
+            joint_delta = float(np.max(np.abs(sol.q - seed)))
+            if joint_delta <= .4:
+                if len(solutions) == 150:
+                    raise IKError("Cartesian refinement exceeds the planning bound")
+                solutions.append(sol)
+                return sol.q
+            if not refinements:
+                error = IKError("Discontinuous IK branch; no trajectory dispatched")
+                error.path_failure = {**failure_pose(position, orientation, start, end),
+                                      'max_joint_delta_rad': joint_delta}
+                raise error
+            middle = (start + end) / 2
+            mid_q = advance(seed, start, middle, refinements - 1)
+            return advance(mid_q, middle, end, refinements - 1)
+
+        for i in range(count):
+            q = advance(q, i / count, (i + 1) / count, 3)
         return solutions
 
 

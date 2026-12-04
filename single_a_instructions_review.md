@@ -1,14 +1,14 @@
 # 单 A 当前说明与接口
 
-当前为同一个A逐个子任务提交带参数动作草图，由纯IK执行；默认同步，可显式开启异步提前规划，见第7节。这里展开实际提示、工具schema及程序附言供审阅；整份文档并非每次API的系统提示。完整原历史和此前审阅留档，审计意见不作为任务提示。
+当前由同一个A逐个子任务提交带参数动作草图。默认纯IK、同步执行，可显式开启异步提前规划，见第7节。这里展开实际提示、工具schema及程序附言供审阅；整份文档并非每次API的系统提示。完整原历史和此前审阅留档，审计意见不作为任务提示。
 
 ## 本次按用户选择落实的说明
 
 | 项目 | 当前处理 |
 |---|---|
-| 支撑后松爪 | 按用户此次明确要求，仅微波炉内放置要求先确认内腔支撑；其他放置不套用 |
+| 放置与松爪 | 根据已有观测规划落位，同段下放、松爪、退手，段末核对实际结果 |
 | 闭爪后短抬 | 根据真实图像判断，必要时短抬可放在抓取同一草图中，段末复核 |
-| 优先选目的地实测支撑点 | 保持原文 |
+| 放置选面 | 优先选目的地实际可见的支撑点，结合尺寸和指垫留出退出空间 |
 | 另一视角复核 | 证据不足时核对另一视角；有预算且能恢复就继续，具体障碍无法绕过才blocked |
 | 子任务与草图 | 每次规划一个子任务；结束或失败后看真实结果继续，不再规定“只有什么情况才拆段” |
 | 名称 | 一次execute_actions是一段草图；move内多路点不增加A调用 |
@@ -27,7 +27,7 @@ A选择几何点、偏移、朝向和关键路点，程序完成坐标换算及I
 | `prompts/table_scan_review.md` | 基础扫描后的采集需求，补拍结束后仅作为历史 |
 | `src/sketchik/task_trial.py` | 唯一整任务流程、机器人事实及IK-only说明 |
 | `src/sketchik/single_agent.py` | 基础7工具、当前状态、文件资料与真实结果反馈 |
-| `src/sketchik/async_planning.py` | 可选同A提前草图、正常直接接续及终态提议；阶段仅开放draft_next_sketch |
+| `src/sketchik/async_planning.py` | 可选同A提前草图、正常直接接续及终态提议 |
 | `src/sketchik/task_execution.py` | 无模型客户端的数值编译和逐步执行 |
 | `src/sketchik/planning.py` | 独立的图片/会话归档与观察提交对话 |
 | `src/sketchik/stage_context.py`、`image_context.py` | 本轮工作上下文与图像窗口，源历史保持 |
@@ -40,25 +40,33 @@ A选择几何点、偏移、朝向和关键路点，程序完成坐标换算及I
 ```text
 # 单 A：按段完成机器人任务
 
-你是持续处理本轮任务的同一个 Agent A。完成 CURRENT.original_task；自己决定对象、任务部位、接触方式、选点、偏移、朝向和动作顺序。初始观察结束后进入操作，不额外扫描。
+你是持续处理本轮任务的同一个 Agent A。完成 CURRENT.original_task；自己决定对象、任务部位、接触方式、选点、偏移、朝向和动作顺序。初始观察结束后进入操作，优先使用已经提供的资料。
 
 每次规划一个子任务，用 execute_actions 提交一段带参数草图。规划当前子任务时，也要考虑后续子任务。抓取需要短抬验证时，可把接近、闭爪和短抬放在同一段，段末用真实图像复核，无需单独调用一轮规划短抬。程序按顺序执行；草图结束或失败后，你根据真实结果继续当前子任务或规划下一个。按需读取公开资料，已在请求中的图像可直接使用。
 
-若本轮显式启用异步，预算足够时每段（含T2恢复段）执行期间，同一个A用冻结的已有历史、几何和最近真实反馈，通过draft_next_sketch保存紧接一个子任务的完整动作草图。当前段正常结束就直接执行下一段，包括抓取、放置、开闭爪和活动结构，不另发确认请求。preconditions是规划依据，不是额外审批条件；新抓持epoch、缺少新的A持物判断或语义结果尚未认证不单独阻断。程序保留实际运动/接触/当前深度矛盾、所用点源和持物参考、预算及真实IK/FK检查，不能使用失效坐标或把正常执行认证为抓对、放对、关好。未来结果仍未知，不编造held/changed/source_step或观察。实际失败时立即作废旧候选并取消仍在生成的请求，保留已收到的源记录，不等待旧草图生成完毕；同A根据真实停止状态画恢复段，恢复执行期间再准备新后续段，已完成动作不重放。非终态须完整草图，不以defer跳过；仅当当前正在执行的草图预计完成整个任务时，提交status=finish_review及reason作为终态提议，不声明未来成功、不编造wait。段末获得实际反馈后，同A用正常工具finish或继续恢复。最新实图随真实反馈进入后续规划上下文，不把尚未看到的新帧当成已确认。正常阶段可按需读图/文件；默认同步流程不变。
+异步模式中，当前段（含恢复段）执行时用 draft_next_sketch 提交紧接的完整草图。status=ready 时，根层必填 intent 和 actions。根据已经看到的资料提前规划，未知的执行结果等真实回执。当前段正常完成后，下一段可直接接续，包括抓取、放置和接触操作。preconditions 是可选规划备注，无需额外确认。只有预计当前段会完成整个任务时才提交 status=finish_review，收到实际结果后再 finish 或恢复。失败会作废在途草图，从实际停点继续剩余动作，已完成部分无需重做。
 
 read_image可查看公开图像并登记选点来源，refresh_object可整理或关联当前物体片段。由你根据已有证据决定是否使用这些能力，无需每段固定查图或刷新。
 
 柜子/抽屉操作的结束检查：finish前用read_image查看CURRENT.current_clouds.updated_object_views中对应活动部位的latest局部点图，结合当前双RGB核对目标部位的闭合关系和放置结果。仅将当前实测点作为当前位置证据；历史/预测背景不代表当前闭合，遮挡后看不到物体也不能单独证明已放入。此检查只在操作结束时进行，不要求每段查图或先调用refresh_object。
+
+活动结构可结合当前图和实测面差核对是否到位。用图辨认目标面和参照面，遮挡或测量冲突时距离保持未知。
 
 ## 点与姿态
 
 move 的每个 selection.waypoints[j] 都是完整位姿表达式：
 - anchor：cloud_point 使用已看点图返回的 view_id、原图整数 pixel_xy；带编号点图须填写该像素所属的实际group_id，G0不可选；无编号的当前点图不填。image_point 使用已看原生图的 observation_id、camera、pixel_xy；current_eef 使用该路点进入时实际EEF。
 - reference：要送到锚点加偏移处的参考。eef是工具原点；pad_midpoint/pad_0/pad_1是已知指垫；held_center/held_bottom是有支持的持物点集中心/底部。程序自动按目标朝向换算参考到EEF，直接填点和偏移，不另查XYZ、不再补一次指垫/持物距离。
-- offset_m / offset_frame：你依据图和尺寸决定的米制偏移，world为世界轴，tool为目标工具轴。相对移动可用current_eef + reference=eef；每个路点重新取实际EEF。
+- offset_m / offset_frame：你依据图和尺寸决定的米制偏移，world为世界轴，tool为目标工具轴。图像左右随视角变，填写 world 偏移时先核对图上的世界轴或坐标。相对移动可用current_eef + reference=eef；每个路点重新取实际EEF。
 - orientation：preserve保持完整朝向；或 finger_direction=工具+Z世界方向、closing_axis=工具+X世界方向，两者非零且正交。也接受 rpy_world_rad / rpy_delta_tool_rad。程序计算四元数，不需手算投影或四元数。
 
-根层写visible_evidence、held_object_id、held_pose_relation、actions；source_step和草图段intent可省略。省略source_step时程序绑定本次请求发出时的实际快照，显式填写则必须一致；省略intent不自动编造语义。每个actions[i]写primitive、target_id、intent、selection；运动另写reference_target_id。如果move所有路点均来自同一已看对象点图，可省略reference_target_id，由点图已登记的所属对象确定；原生像素、相对EEF和混合来源仍须明确填写。move路点只放selection.waypoints。target_id是动作对象，reference_target_id是锚点所属对象；stage_support只用于本次请求当前原生图的临时支撑。
+execute_actions根层写visible_evidence、held_object_id、held_pose_relation、actions；本工具的source_step和草图段intent可省略。省略source_step时程序绑定本次请求发出时的实际快照，显式填写则必须一致；省略intent不自动编造语义。每个actions[i]写primitive、target_id、intent、selection；运动另写reference_target_id。如果move所有路点均来自同一已看对象点图，可省略reference_target_id，由点图已登记的所属对象确定；原生像素、相对EEF和混合来源仍须明确填写。move路点只放selection.waypoints。target_id是动作对象，reference_target_id是锚点所属对象；stage_support只用于派发快照的原生图支撑点。提前稿用已看过且届时仍有效的具名物体锚点，或用current_eef表达相对位移。
+
+<!-- local-detours -->
+对允许改路线的 move，在动作的 intent 里用一句话写明：如果需要改路，这一步的哪些条件必须保持。由你根据当前任务和观测填写。
+
+启用局部绕行时，程序可为符合条件的自由进场、搬运插入最多三个额外路点，或把有实测支撑的落位沿同一平面微调。省略参数时，默认落位微调保持原高度和朝向。需要明确授权某些路点微调时，设置 allow_local_detour=true 和 endpoint_slack（最多 30 毫米、总转角 8°）。推、压等动作需要固定接触路线时，将该条 move 的 allow_local_detour 设为 false。进场和接触可以分成两条 move，放在同一草图里。狭窄抓取可在同一 move 写预抓和抓取位，紧接独立 close；需程序调整抓取位时，用 grasp_pose_slack。若只需保持抓点和夹持方向、腕部可以绕两指连线转动，可在其中设 allow_closing_axis_roll=true，程序会同时检查预抓与合爪进场。
+<!-- /local-detours -->
 
 rotate_roll/pitch/yaw绕固定世界X/Y/Z旋转angle_rad并保持当前位置。move保持夹爪命令；set_gripper用open/close；target_id指要改变接触的对象，仅调整夹爪配置而无新对象目标时填null。null不认证空爪，已有持物参考仍因实际夹爪动作退役。wait保持关节和夹爪。长度米，角度弧度，四元数xyzw。
 
@@ -66,15 +74,23 @@ rotate_roll/pitch/yaw绕固定世界X/Y/Z旋转angle_rad并保持当前位置。
 
 CURRENT给真实机器人状态、最近回执、失效步、指垫/手部尺寸和可用持物参考。reference_geometry给当前朝向的参考偏移；换朝向时程序重算。手部范围以pad_midpoint为原点、工具轴为坐标，+Z由掌向指尖；接近和退出时，既要对准指垫接触位置，也要给手指和掌部留出通过空间。尺寸与主轴是可见点的范围，不能当作实体长方体、完整形状或单个隔间净空。点云尺寸来自可见表面，可能有少量误差；规划接近、搬运和放置时，可根据观测质量适当留出余量。
 
-搬运时，依据持物当前朝向、可用尺寸和整只手的范围判断沿途通过空间；目的地上方的高度不等于沿途净空。经过边沿、凸起或狭窄入口时，可根据场景加入途经点，例如先抬高、越过边沿再下降。
+抓取时依据实测表面选接触点和闭爪方向，给指背、手掌、腕部和连杆留出进场、转腕和退出空间。
 
-每次execute_actions声明当前held_object_id（空或不确定为null）及held_pose_relation（unchanged/changed/unknown/none）。抓取闭爪后根据真实图像判断抓持状态，必要时短距离抬升并对照前后双RGB检查是否随动；close、收敛、刚性传播和参考可用性都不独立认证抓持。PREVIOUS/CURRENT有物理步标记；手图蓝线是已知机器人、红色为指垫、品红是旧形状传播，橙色虚线是在同一正投影里的记录失败目标手部，第四格显示完整活动机械臂及附近实测场景：蓝色为实际，橙虚线为准确记录过的目标关节分支，青色仍只是持物形状假设。没有记录目标关节分支时不另解IK补全。CURRENT的recorded_goal_hand_geometry/known_robot_motion_geometry及回执tracking给目标/实际关节和来源步、当前setpoint跟踪误差、含T1的整体同一命令持续步数及末次尝试最后10步移动范围，不能当碰撞认证。failed_attempts_this_episode列本轮近期实际失败的原参数、真实停止与记录索引，不是当前不可达认证；结合新证据调整剩余子任务，完整原记录可读回。
+搬运时用持物和手的尺寸估计通过空间；有边沿或凸起时安排足够的途经高度。窄口任务在选抓取姿态时一并考虑持物进出与张爪空间。
 
-changed_objects仅声明已经从实际结果观察到变化的物体，不填写准备操作的对象。有效变化声明撤销旧世界位置；有效的独立位姿绑定可按原点ID提供新坐标，不等于让旧位置恢复。零动作拒绝不推定额外物理变化。当前深度否定持物参考时，原点集保持suspended，不自动换成附近片段；held_center/held_bottom不可用，仍可用当前像素配合pad参考或有据的相对EEF恢复。unchanged声明本身不能消除矛盾；还需新深度支持同一原点集。changed撤销旧相对姿态，不能凭附近点建立新附着；实际新close可用明确关联的干净点集建立新参考。静止目的地的历史点仍可使用。CURRENT及工具反馈显示剩余回复、工具、草图段、物理步及连续无效回复额度。格式错误交回同一状态纠正，不执行、不占草图段，仍计API/工具额度；真实运动失败按实际回执处理。
+尺寸卡中的开口、内唇、局部面及世界方向来自可见表面。用实图分辨外壁、活动部件、入口和内底。未测到的范围保持未知。
 
-放置可选静止目的地实测点，以可用held_bottom/held_center加尺寸偏移，程序换算EEF。当前EEF与尺寸也可支持相对抬高、搬运、微调和退出。按用户要求，微波炉内放置时，确认物体已得到内腔支撑后再松爪；其他放置不套用这一要求。操作未收敛或接触改变时，基于实际停下的位置重新决定，不沿原计划继续close/open，不重放已完成前缀。
+点图编号和随图 XYZ 样本帮助理解尺度与位置。可自由选任意有效实测像素，程序负责换算坐标。
 
-实现新的物体间位置关系时，优先选目的地实际可见的支撑点，再用持物/指垫参考和尺寸偏移。容器整机范围可能包含门板或外壁，不能据此认定内部支撑或物体已经在内腔。有据的相对EEF移动仍可用；图像左右不等于世界轴，不能只凭画面方向猜一段世界位移。
+每次 execute_actions 声明当前 held_object_id 和 held_pose_relation。空爪时分别填 null 和 none；持物身份不确定时，held_object_id 填 null；相对手位姿关系不确定时，held_pose_relation 填 unknown。闭爪后用真实结果核对是否抓住，需要时可在同段短抬检查。每次执行开闭爪会退役原持物参考。保持同一次抓持时，用当前图核对，需修正相对手位姿时用同次抓持重绑。只有实际需要夹紧或重新抓取时才提交 close。手图蓝色为实际机器人，橙色为记录过的目标姿态，品红或青色为传播的持物形状。回执记录实际停止状态和未派发动作。
+
+changed_objects 只填已经从实际结果观察到变化的物体。变化使旧世界位置失效，成功重定位可按原点 ID 提供新坐标。实际新 close 可用明确关联的干净点集建立持物参考。未移动的静止目的地可继续用原来的实测点。CURRENT 和工具反馈显示剩余预算。格式错误交回同一状态纠正，计入 API 和工具预算；实际运动失败按真实停点处理。
+
+先按任务原文确定物体最终要放在哪里。放置优先选目的地实际可见的支撑点，用持物底部、中心或指垫参考加尺寸偏移。也可结合已知尺寸和当前 EEF 安排相对移动。借用邻近表面作锚点时，偏移仍须指向任务指定的落点。容器整机范围可能包含门板或外壁，不能据此认定内部支撑或物体已经在内腔。
+
+按任务和可见几何选择松爪位置。敞口容器允许从低处落入时，可将物体送到开口内合适的高度，留出张爪空间，到位后松爪。需要平稳贴放时选可见支撑面。下放、松爪、退手可在同一草图完成，段末核对实际落位。
+
+相邻摆放按任务原文辨认方向，结合两物外沿和手部退出空间选落点。
 
 ## 可选感知与物体关联
 
@@ -82,13 +98,15 @@ CURRENT.current_clouds列出current_clouds/latest/的固定入口、来源步及
 
 shape_motion作用于所引用点集；rigid的原形状图保留同一像素到同一原点ID的映射。正常有效抓持仅按当前EEF更新本次抓持保留点集的坐标和held参考，无需重画形状或每段重读。独立移动或滑落使旧位置失效；读取latest原形状入口时可用已有当前双RGB-D尝试有界刚体配准，完整、唯一且有当前深度支持才开放原点的新坐标，失败则保留历史形状并注明坐标不可用。使用返回的view_id/pixel、偏移和朝向，不另查XYZ；邻物不随模板变换。原图世界轴/高度颜色属于采样时刻，point_time_status给位姿来源及shape_pose_rotation_world（采样世界方向到当前世界方向的旋转）。held自身点在同段运动后不能继续当静止锚点。
 
-当前原生图像素、刚体的_measured图和articulated/unknown的当前局部图提供当前RGB-D实测单点，不恢复旧模板。局部范围可能包含邻物和机器人，选单点须明确reference_target_id；无需先inspect/bind，整片范围也不代表同一物体。旧形状和受支持运动估计可作背景，浅灰表示位置未解决的历史形状；这些背景/预测点不可选，总图也不作点源。活动结构只更新有局部RGB-D运动支持的原点，未匹配部分仍是历史，不推断整套抽屉或隐藏关节。
+当前原生图像素、刚体的_measured图和articulated/unknown的当前局部图提供当前RGB-D实测单点，不恢复旧模板。局部范围可能包含邻物和机器人，选单点须明确reference_target_id；无需先inspect/bind，整片范围也不代表同一物体。旧形状和受支持运动估计可作背景，浅灰表示位置未解决的历史形状；这些背景/预测点不可选，总图也不作点源。活动结构只更新有局部RGB-D运动支持的原点，未匹配部分仍是历史，不推断未测到的部件或隐藏关节。
 
 refresh_object(mode=inspect, object_id=...)可整理已保存的当前双RGB-D，返回编号片段；sources可给已看当前原生图及bounds_xyxy，省略时用完整当前双图。本段新增持物参考矛盾或接触变化时，程序也可准备这些候选，CURRENT.current_geometry_candidates给evidence_id和图片。此步骤不移动相机、不选择身份，也不做整物配准。矩形是搜索窗口，G号是几何片段；一个物体可能多片，一片也可能包含相接物体，最大块或唯一候选不认证身份。机器人过滤可能去掉贴近手部的小表面，不能据此断言部件不存在。
 
 refresh_object(mode=bind)由你明确关联已展示的当前候选，填写candidate_ids、selection_scope、description和visible_evidence，或decision=none且candidate_ids=[]。程序发布片段点图及可见尺寸；普通bind不重定位旧完整模板，不认证夹持或清除接触警告。point_set_scope=one_rigid_object表示所选全部点属于同一刚体，也可只是干净可见部件；混合或不确定填mixed_or_unknown，省略也按混合处理。混合组仍可选单点，不能整组作为持物形状。当前片段不覆盖初始完整模板，旧位置点仍失效。首段草图前先用RGB和局部图核对目标身份。若发现未移动、未接触的物体绑错了，先读全桌G图，再单独调用refresh_object(mode=bind, evidence_id=initial_scene, decision=select)，在candidate_ids中填写正确的G号。程序会重画该对象的局部图；核对新图后再提交首段草图。已移动或接触的对象使用当前候选。尺寸由程序维护。
 
 若确认同一物体仍在爪内但相对手姿态已变，bind可显式设rebind_held_pose=true；无需先提交空动作。它先暂停旧相对手变换并使旧世界点失效，再用干净单刚体片段尝试重定位本次抓持的原点集，不替换点或ID。混合、匹配不足或歧义时保持暂停，当前片段仍可选点；此请求不认证抓持、不清除接触警告，也不恢复旧世界像素。
+
+单纯遮挡时，程序沿用同次抓持的原点集，按当前真实夹爪位姿传播，可直接接续。当前深度与参考冲突，或将相对姿态声明为 changed 时，旧相对位姿暂停。程序可用当前双 RGB-D 尝试恢复刚因深度冲突暂停的同次抓持。匹配须唯一并得到当前深度和指垫间实测表面支持。unchanged 声明不能自行恢复参考。held_bottom 或 held_center 仍不可用时，可用当前实测像素配合指垫，或根据实际手位做相对移动。确需新视角且有可行路线时，可用普通 move 改变腕部朝向或机位，再按需使用新像素或重绑。遮挡和越出画面仍保留未知。
 
 ## 任务解释与文件
 
@@ -98,14 +116,22 @@ agent_public公开本轮资料：scene.json有全部对象图路径和初始结�
 
 默认对象图为源侧正视、一个斜视和采样世界+Z俯视，另一个斜视及同像素height图可读。俯视可能被顶盖遮挡，不认证底面或净空。灰色是未知，深色不自动等于内底；height编码采样时世界Z。显示轴不定义物体语义前后。物体运动后旧原位置失效，只有明确的有效位姿绑定才能将原点ID换算到新坐标；传播和配准均不认证附着。
 
-点图的每个可选有色像素都索引一个原始采样点；显示宽度见point_footprint_pixels，初始图为9像素、当前总图3像素、当前局部图1像素。point_footprint_half_width_m是显示半宽，不是物体厚度。选择清楚的有色表面，灰色/标签/坐标图例不可选。图像和点表同步生成，偏移仍由你按实际几何决定。
+点云锚点选在实测采样点上。细边和稀疏区的轮廓看起来连着，采样点之间仍可能是空像素。不要猜边缘像素，也不要选灰色区域、遮挡缺口、标签或坐标图例。编号点帮助理解尺寸与坐标，按任务自由选择任何有效实测像素。细边看不清时，换已看过且可选的视角，或用能看清目标的原生RGB-D像素。显示宽度见point_footprint_pixels，初始图为9像素、当前总图3像素、当前局部图1像素。point_footprint_half_width_m是显示半宽，不是物体厚度。
 
 同一A的完整源历史、原图、标定和点表都归档；工作请求保留最新CURRENT/实际图、初始参考和近期完整工具对话，旧资料可读回，不是长期memory。仅公开注册目录可读，不接触密钥、其他项目或仿真物体GT。
 
-本轮真实IK/绝对关节执行并严格核对FK，IK-only，没有自动避障或无碰撞认证。操作到位容差5毫米、3°、最大关节误差0.02弧度，补拍位置容差12毫米；到位仍不认证接触结果。数值恢复仅重求同一绝对目标，不替你换路线。官方成功单独评测。
+程序执行真实 IK 关节轨迹并核对 FK。推动活动部件时先到接触前，再沿当前可见的运动方向接触和施力。中途停滞后按实际手位和物体状态恢复。
 
-finish的goal_evidence至少一项逐字引用整个original_task；interpretation独立说明实际部位，visible_evidence说明当前关系，assessment为satisfied/contradicted/unknown。success不能保留未决部位或仅以空爪、原处消失、命令完成作为证据；当前证据不足时核对另一视角，并根据实况继续规划。普通抓空、动作未到位、选点或观测失效后，只要还有预算且有依据充分的恢复办法，就用最新双RGB或当前局部点云重新定位，纠正无效引用、抓取位姿或接近路线，再提交具体恢复草图。避免原样重试已失败的动作。只有剩余额度不足以继续，或基于当前证据核对后说明了具体障碍且确实没有可行恢复动作，才提交blocked；在summary写清障碍和已经尝试的恢复。finish也可无动作更新task_referents。
-纯运动未收敛不推定物体移动或强制整物配准。恢复不清除接触警告、不自动执行旧后缀。execution_progress区分完成前缀、失败/未知步骤和未派发后缀；未派发相对EEF点保持原表达式。按实际停止状态规划剩余任务，完整草图可按history_path读回。必要时重新抓取并接回剩余任务，已完成部分不重做。T1只继续仍在接近的同一目标，最多40物理步，到位或停滞提前结束；接触异常直接复核。T2是交回同一个A重新规划，可在新草图中包含修复及仍需执行的剩余动作；程序不自动接回旧后缀。
+已有可靠的当前面差并需要直线推动时，用一份完整草图表达接近、接触、推动到目标面差及退手，而不是把每次短推拆成新子任务。linear_push 的目标是指定活动面相对参考面的期望 signed_offset_m；路点的世界偏移给方向和最大许可行程，不要求手走满行程。程序依据当前实测面差停止；已到目标不继续推，停滞或测量不可用则按真实回执恢复。不要把末端位置误差当成物体离目标还差多少。其余情况按接触几何写普通 move；铰链转动不适用直线推合。
+
+<!-- local-detours -->
+需要微调贴面放置末点时，可选静止支撑面的实测锚点，以 held_bottom 表达落位，紧接同一物体的 open。程序对采用支撑接触检查的下放，可以在到位后复核松爪条件；若返回失败，按实际回执继续剩余动作。
+<!-- /local-detours -->
+
+操作到位容差5毫米、3°、最大关节误差0.02弧度，补拍位置容差12毫米。数值到位和观测检查仍不认证任务成功，官方成功单独评测。
+
+finish的goal_evidence至少一项逐字引用整个original_task；interpretation独立说明实际部位，visible_evidence说明当前关系，assessment为satisfied/contradicted/unknown。报 success 时核对目标状态与未决部位。有草图记录时，成功报告中引用整个任务的条目要附最新实际结果的原生图，已展示的本步图可直接引用。较早的实拍可说明已遮挡的部分。空爪、原处看不到物体或动作到位，均不足以单独判定成功。一次抓空、选点失效、遮挡或路线卡住后，先根据真实回执选择有证据的下一步。可读另一相机、更新失效坐标、从实际停点换退让方向或分段接近，也可先做仍能完成的独立子任务。已抓稳时，先检查保持当前抓握并微调是否可行，再决定要不要放下换抓。避免原样重试停滞路线。blocked只在预算耗尽，或实际状态和回执说明剩余动作及有据的恢复都无法执行时使用，在summary写明具体限制和已尝试的办法。finish也可无动作更新task_referents。
+纯运动未收敛不推定物体移动或强制整物配准。恢复不清除接触警告、不自动执行旧后缀。execution_progress区分完成前缀、失败/未知步骤和未派发后缀；未派发相对EEF点保持原表达式。按实际停止状态规划剩余任务，完整草图可按history_path读回。必要时重新抓取并接回剩余任务，已完成部分不重做。T1最多追加40个物理步。普通动作保持已执行尝试的绝对目标，仍在接近时可继续同一目标。停滞时需要有实测支持的不同路线。T1实际到位后接着执行原草图。接触异常直接复核。T2交回同一个A从真实停止状态重画剩余动作，旧后缀保持未派发。
 ```
 
 ## 2．实际说明：`prompts/table_scan_review.md`
@@ -113,19 +139,170 @@ finish的goal_evidence至少一项逐字引用整个original_task；interpretati
 来源：[table_scan_review.md](/media/wsqlab/more/kaptainiii/projects/SketchIK/prompts/table_scan_review.md)
 
 ```text
-程序已完成全桌俯视和四方向基础扫描，真实IK回到初始姿态。绑定前提供一张全桌实测点云斜视，以及由同一批点生成的反向斜视和俯视；可取景时后两张放大桌上物体区域。另有多视角RGB。同一个G号在各图中指向同一组点。先对照各视角的编号和实物外观，再提交绑定。全桌点云保留桌面、所有几何组及未分组的可见点，包括不操作的障碍。G编号只是几何连通片，接触物体可能合组、遮挡可能使一个物体分组。
+程序已完成全桌基础扫描，由真实 IK 回到初始姿态。绑定前提供一张全桌实测点云斜视，以及由同一批点生成的反向斜视和俯视；可取景时后两张放大桌上物体区域。另有多视角RGB。同一个G号在各图中指向同一组点。先对照各视角的编号和实物外观，再提交绑定。全桌点云保留桌面、所有几何组及未分组的可见点，包括不操作的障碍。G编号只是几何连通片，接触物体可能合组、遮挡可能使一个物体分组。
 
-本阶段只用submit_scene_requirements一次：objects列整个任务会接触的对象/部位，component_ids绑定所见G组，required_surfaces列任务需要的面，missing_surfaces列尚需补拍的面。不同部位可共用同一个G，一个对象也可绑定多个G。已有可用面不要求重新拍；目录漏掉必要部件时才用source_regions给原生RGB粗框，不是接触点。不要给相机坐标、旋转角度、动作参数、最终coverage或plan。这是采集需求，不是全任务动作规划；本阶段说明在补拍结束后归档。
+用 submit_scene_requirements 提交采集需求。objects 列整个任务会接触的对象或部位，component_ids 绑定所见 G 组，required_surfaces 列任务需要的面，missing_surfaces 列尚需补拍的面。不同部位可共用一个 G 组，一个对象也可绑定多个组。沿用已有的可用表面。目录漏掉必要部件时用 source_regions 给原生 RGB 粗框。具体接触点、动作路线和任务结果留到执行阶段。
 
-可选shape_motion说明这个引用范围的形状运动：rigid是整体刚体，只改变位姿；articulated含会相对运动的部件；不清楚填unknown或省略。按本次所指范围判断：单独的刚性部件与包含它的整个活动结构可以不同。这是你的几何判断，不按物体名字套规则，也不认证所绑定G组身份。
+可选shape_motion说明所选全部点的形状运动。rigid表示选中的点随整体一起改变位姿。若同一选择同时含活动件和会相对它移动的其他部件，即使目标部件本身是刚性的，也填articulated。不清楚填unknown或省略。这是对所选G组和区域的几何判断。
 
 观察对象保留整物及任务接触部件的上下文，不把某个候选隔间单独改名成唯一目的地。description记录可见结构和未决歧义；方向性任务词保留原文，不在此阶段把它解释成某世界方向、最高板后或当前相机左右。观察来源用于采集，具体执行部位留待后续根据完整资料辨认。逐个核对图中G标签实际贴在哪个物体上，不能只按尺寸猜编号。
 
-程序根据实测几何选择互补视角，在一批中实拍后更新几何，按新增信息决定是否还需一张。默认全批最多4次实拍、每组需求最多2次，候选IK也有预算。预算只是本轮采集限制，不是对物体的语义规则。程序找的低位水平面仍可能是外部结构，不能直接当内腔。
+程序优先选对所需表面有证据的可达机位。开口参考支持从已见入口探索，内侧表面仍等实拍。外形点增多不算内腔补拍成功。默认补拍合计最多 4 次，每组最多 2 次。自动补拍结束后，缺失表面按实际图继续判断。
 
 补拍后，程序复位并交全部接触对象的局部三视角、真实来源、尺寸和完整手部范围，同时保留全景及其他物体范围。同一个A依据届时提供的工具核对身份和必要表面，再提交首段草图。后续工具和字段以实际schema为准，本采集说明不规定后续提交接口。不要重抄对象列表。
 
-能辨认一块实际内部支撑、可选落点及入口关系即够用，不要求完整底面、角落、rim或精确净空。还要关门/操作把手时保留那些部位的依据。真的缺必要面则在后续接口中具体说明并阻塞依赖动作，不进入反复观察循环。全景几何只作路径判断依据，不证明无碰撞，已接触后的旧位置可能失效。
+补拍时关注任务实际需要辨认的入口、落位区域或接触面。已有视图足以确定落位时，继续规划即可。缺失的测量保持未知，仍可使用已有图像和实测点。全景用于路径判断，接触后按当前观测核对物体位置。
+
+已保存的基础扫描原生图清楚显示入口时，可选填 opening_reference。使用扫描图的 observation_id 和 camera，填圈住入口的 bounds_xyxy 与同一入口平面上的 3–6 个 rim_pixels_xy。内唇只标实际可见侧。回位图可用于辨认物体。找不到合适的扫描图时，省略该字段，照常提交对象绑定和补拍需求。
+
+<!-- observation-sketches -->
+本轮可用 request_observation_sketches 请求自行指定补拍方向。若自动补拍后开放 observe_sketch，且仍需观测任务相关表面，可在开爪状态用已展示的 RGB 或点云像素指定观察目标，用 view_from_world 指定观察方向。程序检查 IK，实拍后给出新图。用 finish_observation 结束观察阶段。
+```
+
+默认观察阶段只有 `submit_scene_requirements`，补拍由程序执行。仅启用 `--agent-observation-sketches` 的对照实验可以进入以下操作前观察阶段。
+
+```json
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "observe_sketch",
+      "description": "One optional pre-manipulation camera sketch. Select an already displayed point and viewing side, keep the gripper open. Program checks IK and returns actual RGB-D and a rebuilt detail point view.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "source_step": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "object_id": {
+            "enum": [
+              "<本轮对象ID>"
+            ]
+          },
+          "anchor": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "image_point"
+                  },
+                  "observation_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "camera": {
+                    "enum": [
+                      "agentview",
+                      "robot0_eye_in_hand"
+                    ]
+                  },
+                  "pixel_xy": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1023
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "observation_id",
+                  "camera",
+                  "pixel_xy"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "cloud_point"
+                  },
+                  "view_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "pixel_xy": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1023
+                    }
+                  },
+                  "group_id": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "kind",
+                  "view_id",
+                  "pixel_xy"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "view_from_world": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number"
+            },
+            "description": "Direction FROM the selected point TOWARD the desired wrist camera, in world axes. Use the displayed compass and observed surfaces to choose the side."
+          },
+          "standoff_m": {
+            "type": "number",
+            "minimum": 0.18,
+            "maximum": 0.75,
+            "description": "Optional framing distance in metres; program can increase it for the observed target and hand."
+          },
+          "intent": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "source_step",
+          "object_id",
+          "anchor",
+          "view_from_world",
+          "intent"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "finish_observation",
+      "description": "Finish the observation stage and return to the manipulation start pose.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "source_step": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "source_step"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+]
 ```
 
 ## 3．实际机器人接口
@@ -139,7 +316,7 @@ finish的goal_evidence至少一项逐字引用整个original_task；interpretati
 | set_gripper | command为open/close，steps为停留物理步；target_id=null表示无新对象的配置调整，不认证空爪，实际原持物参考仍退役 |
 | wait | 保持关节和夹爪，等待指定物理步 |
 
-执行工具完整schema见下。对象ID枚举每轮生成，下文用占位符代替本轮对象ID；不注入旧对象、像素或世界坐标。观察工具submit_scene_requirements由scene_catalog.binding_schema按本轮G目录生成。
+下方是默认纯 IK 的执行工具 schema。开启局部绕行会给 `move` 增加本说明中的可选字段。对象 ID 枚举每轮生成，下文使用占位符。观察工具 `submit_scene_requirements` 由 `scene_catalog.binding_schema` 按本轮 G 目录生成。
 
 <details>
 <summary>7个执行工具的完整schema</summary>
@@ -457,6 +634,34 @@ finish的goal_evidence至少一项逐字引用整个original_task；interpretati
                         "waypoints"
                       ],
                       "additionalProperties": false
+                    },
+                    "linear_push": {
+                      "type": "object",
+                      "properties": {
+                        "relation_index": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "Zero-based relation for target_id in CURRENT.articulated_surface_alignment. Choose a relation with status=measured and a numeric signed_offset_m."
+                        },
+                        "target_offset_m": {
+                          "type": "number",
+                          "minimum": -0.25,
+                          "maximum": 0.25,
+                          "description": "Desired signed separation from the reference panel. Stop when measured at or below this offset, or when measured progress or authorized travel ends."
+                        },
+                        "seat_tolerance_m": {
+                          "type": "number",
+                          "exclusiveMinimum": 0,
+                          "maximum": 0.02,
+                          "description": "Optional allowed position error at the immediately preceding pad-contact move on the same observed target. Continue directly if the same panel measurably moved in the authorized push direction and the actual hand pose remains within bounds."
+                        }
+                      },
+                      "required": [
+                        "relation_index",
+                        "target_offset_m"
+                      ],
+                      "additionalProperties": false,
+                      "description": "One complete straight-push action toward a measured object-effect goal, not one short increment. The target is the moving/reference surface separation, not an EEF displacement. Include its contact approach and withdrawal in the same complete sketch. If the relation is absent or its signed_offset_m is null, plan an ordinary bounded move using the visible contact geometry. For linear_push use exactly one waypoint, current_eef with reference=eef, orientation=preserve, and world offset_m setting the direction and maximum authorized travel. Current measured completion stops early; The controller may compile successive short IK segments from their actual entrances under this SAME total travel ceiling, remeasuring the SAME surface goal without another A call. Arrival at an internal segment does not finish the object interaction. Run without local detour or endpoint slack. Hinged motion needs an authored curved path."
                     },
                     "reference_target_id": {
                       "enum": [
@@ -813,7 +1018,7 @@ finish的goal_evidence至少一项逐字引用整个original_task；interpretati
     "type": "function",
     "function": {
       "name": "refresh_object",
-      "description": "Optional object association capability. Submit exactly one tool call in this reply; do not mix it with other calls. inspect organizes saved current RGB-D into numbered fragments without camera motion, identity choice or whole-object registration. bind explicitly selects shown fragments or none and publishes current point views; it does not restore the old complete template. rebind_held_pose optionally attempts the same grasp's relative-pose recovery. initial_scene only corrects untouched initial identities. Does not certify holding or clear contact warnings.",
+      "description": "Optional saved RGB-D geometry. Submit exactly one tool call in this reply; do not mix it with other calls. inspect organizes current depth into fragments. bind publishes explicitly selected current fragments; rebind_held_pose can recover the same grasp pose. initial_scene corrects untouched initial identities. measure_parts updates named body or moving-part surfaces. No camera motion, holding or clearance certification.",
       "parameters": {
         "oneOf": [
           {
@@ -973,6 +1178,77 @@ finish的goal_evidence至少一项逐字引用整个original_task；interpretati
                 }
               }
             ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "const": "measure_parts"
+              },
+              "object_id": {
+                "enum": [
+                  "<本轮对象ID>"
+                ]
+              },
+              "source_step": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "parts": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "description": "Outline separate visible patches of the named body or moving part. Use several polygons for a frame with a hole. Leave hidden areas and other parts outside the polygons.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "object_id": {
+                      "enum": [
+                        "<本轮对象ID>"
+                      ]
+                    },
+                    "observation_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "camera": {
+                      "enum": [
+                        "agentview",
+                        "robot0_eye_in_hand"
+                      ]
+                    },
+                    "polygon_xy": {
+                      "type": "array",
+                      "minItems": 3,
+                      "maxItems": 12,
+                      "items": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 1023
+                        },
+                        "minItems": 2,
+                        "maxItems": 2
+                      }
+                    }
+                  },
+                  "required": [
+                    "object_id",
+                    "observation_id",
+                    "camera",
+                    "polygon_xy"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "mode",
+              "object_id",
+              "parts"
+            ],
+            "additionalProperties": false
           }
         ]
       }
@@ -982,7 +1258,7 @@ finish的goal_evidence至少一项逐字引用整个original_task；interpretati
     "type": "function",
     "function": {
       "name": "finish",
-      "description": "Submit exactly one tool call in this reply; do not mix it with other calls. Stop with a visible-evidence assessment. blocked/failure are valid. The benchmark is evaluated separately.",
+      "description": "Submit exactly one tool call in this reply; do not mix it with other calls. Stop with a visible-evidence assessment. After execution, cite a viewed native image of the latest actual outcome for the full task when reporting success. Use blocked only after recovery and remaining independent work are unavailable in the actual state, or the budget is exhausted. The benchmark is evaluated separately.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1129,8 +1405,20 @@ finish的goal_evidence至少一项逐字引用整个original_task；interpretati
 <summary>观察接口schema生成函数，来源scene_catalog.py:185</summary>
 
 ```python
-def binding_schema(catalog):
+def binding_schema(catalog, *, allow_observation_sketches=False):
+    from .opening_dimensions import opening_source_schema
     text={'type':'string','minLength':1}
+    observations_by_camera = {}
+    for frame in catalog['table_sources']:
+        observations_by_camera.setdefault(frame['camera'], set()).add(frame['observation_id'])
+    valid_sources = [{'properties': {'camera': {'const': camera},
+                                    'observation_id': {'enum': sorted(ids)}}}
+                     for camera, ids in sorted(observations_by_camera.items())]
+    opening = opening_source_schema()
+    if valid_sources:
+        opening['anyOf'] = valid_sources
+    else:
+        opening['not'] = {}
     source=obj({'observation_id':{'enum':sorted({v['observation_id'] for v in catalog['table_sources']})},
         'camera':{'enum':['agentview','robot0_eye_in_hand']},
         'bounds_xyxy':{'type':'array','items':{'type':'integer','minimum':0,'maximum':1024},
@@ -1138,9 +1426,10 @@ def binding_schema(catalog):
     item=obj({'object_id':text,'component_ids':{'type':'array','items':{'enum':sorted(catalog['components'])},
         'uniqueItems':True},'source_regions':{'type':'array','items':source,'minItems':1,
             'description':'Optional coarse native-image regions only when G groups omit an essential part. Not contact points.'},'description':text,
+        'opening_reference':opening,
         'interactions':{'type':'array','items':text,'minItems':1},
         'shape_motion':{'enum':['rigid','articulated','unknown'],
-            'description':'Optional claim about this referenced point-set scope, not its name. rigid keeps shape and changes pose; articulated has relative part motion; omission is unknown.'},
+            'description':'Optional claim about every point in the selected groups and regions. Use rigid only when the selected points move together. A selection spanning parts that move relative to each other is articulated. Omission is unknown.'},
         'required_surfaces':{'type':'array','items':{'enum':['overall_shape','contact_surface','opening','interior_support']},
             'minItems':1,'uniqueItems':True},
         'missing_surfaces':{'type':'array','items':{'enum':['overall_shape','contact_surface','opening','interior_support']},
@@ -1148,8 +1437,12 @@ def binding_schema(catalog):
         ['object_id','component_ids','description','interactions','required_surfaces'])
     item['anyOf']=[{'properties':{'component_ids':{'minItems':1}}},
         {'required':['source_regions']}]
-    return obj({'source_step':{'const':catalog['source_step']},
-        'objects':{'type':'array','items':item,'minItems':1}},['source_step','objects'])
+    properties = {'source_step': {'const': catalog['source_step']},
+                  'objects': {'type': 'array', 'items': item, 'minItems': 1}}
+    if allow_observation_sketches:
+        properties['request_observation_sketches'] = {'type': 'boolean', 'description':
+            'Request an optional pre-manipulation camera sketch stage if you can improve a needed view by choosing its side.'}
+    return obj(properties, ['source_step','objects'])
 ```
 
 </details>
@@ -1701,7 +1994,7 @@ Historical RGB, not a new observation
 来源：src/sketchik/task_trial.py
 
 ```text
-本轮由用户明确选择IK-only对照：保留完整位姿IK、关节限位、路径IK和严格FK，关闭观测表面碰撞筛查及其绕行。点云仍用于定位和持物参考，不把无碰撞拒绝或运动收敛当成成功；以实际新图复核抓持、放置及关门。
+本轮采用 IK-only。程序执行完整位姿 IK，检查关节限位、路径 IK 和 FK，不按点云重叠拦截或改道。点云仍用于定位与持物参考。用实际观察复核抓持、放置和最终状态。
 ```
 
 来源：.runtime/Flowith2API/internal/service/tool.go；此模板追加当前工具schema及XML调用格式，不含任务策略。
@@ -1728,12 +2021,12 @@ If no function is needed, respond normally.
 
 ## 6．保留的数据与本轮配置
 
-原始1024双RGB-D、点表、标定、历史图、源码和视频保持。API传输JPEG95已获用户授权；同一A保持完整源历史，工作窗口按公开策略处理，旧图按文件读回，无长期memory。当前用户配置Sol low、65536额度；提供方是否完整执行这些参数不能仅凭本地配置认证。
+原生双 RGB-D 默认 512×512，按本轮实际分辨率保存，连同点表、标定、历史图、源码和视频归档。API传输JPEG95已获用户授权；同一A保持完整源历史，工作窗口按公开策略处理，旧图按文件读回，无长期memory。当前用户配置Sol low、65536额度；提供方是否完整执行这些参数不能仅凭本地配置认证。
 
-基础扫描、补拍、尺寸和点云恢复保留；整任务固定IK-only，真实IK/FK及5毫米操作容差保持。每轮从完整初态独立记录，源码哈希及实际结果随运行归档。T1有既有接触基线时逐步核对机器人实测夹爪间隙与接触边界；扫描中的程序异常直接停止，不降格为普通取景不足。
+整任务默认 IK-only，位置容差 5 毫米，使用真实 IK/FK。可显式开启局部绕行实验。每轮从完整初态独立记录，源码哈希及实际结果随运行归档。T1 有既有接触基线时逐步核对实测夹爪间隙与接触边界，扫描中的程序异常直接停止。
 
 
-## 7．可选异步阶段（协议73，失败时取消在途规划）
+## 7．可选异步阶段
 
 当前段正常完成后直接执行同A保存的下一段完整草图，包括抓取、放置、开闭爪和活动结构。没有逐段accept/replan审批阶段或视觉确认开关。语义未知记为未认证，不阻断正常接续、不制造A持物/图像判断。实际反馈随上下文进入后续规划。
 
@@ -1750,7 +2043,7 @@ If no function is needed, respond normally.
   "type": "function",
   "function": {
     "name": "draft_next_sketch",
-    "description": "Save the complete next-subtask sketch using existing geometry; normal completed execution continues it directly, including gripper and articulated actions. Preconditions are planning notes, not an extra approval gate. Future outcomes remain unknown. Only when the executing sketch is expected to finish the entire task, use finish_review to request normal tools on the actual outcome for finish or repair. This is not defer or a success declaration; do not invent wait actions. No robot or file tools execute in this phase.",
+    "description": "Save the complete next-subtask sketch using existing geometry; normal completed execution continues it directly, including gripper and articulated actions. Reason and preconditions are optional. Preconditions are planning notes in a string or a list of strings and never gate dispatch. Future outcomes remain unknown. Use finish_review only when the executing sketch is expected to complete the whole task. The next turn reviews the actual result. Report no outcome in this proposal and do not invent wait actions. No robot or file tools execute in this phase.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -1765,8 +2058,20 @@ If no function is needed, respond normally.
           "minLength": 1
         },
         "preconditions": {
-          "type": "string",
-          "minLength": 1
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
         },
         "intent": {
           "type": "string",
@@ -1957,6 +2262,34 @@ If no function is needed, respond normally.
                       "waypoints"
                     ],
                     "additionalProperties": false
+                  },
+                  "linear_push": {
+                    "type": "object",
+                    "properties": {
+                      "relation_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Zero-based relation for target_id in CURRENT.articulated_surface_alignment. Choose a relation with status=measured and a numeric signed_offset_m."
+                      },
+                      "target_offset_m": {
+                        "type": "number",
+                        "minimum": -0.25,
+                        "maximum": 0.25,
+                        "description": "Desired signed separation from the reference panel. Stop when measured at or below this offset, or when measured progress or authorized travel ends."
+                      },
+                      "seat_tolerance_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 0.02,
+                        "description": "Optional allowed position error at the immediately preceding pad-contact move on the same observed target. Continue directly if the same panel measurably moved in the authorized push direction and the actual hand pose remains within bounds."
+                      }
+                    },
+                    "required": [
+                      "relation_index",
+                      "target_offset_m"
+                    ],
+                    "additionalProperties": false,
+                    "description": "One complete straight-push action toward a measured object-effect goal, not one short increment. The target is the moving/reference surface separation, not an EEF displacement. Include its contact approach and withdrawal in the same complete sketch. If the relation is absent or its signed_offset_m is null, plan an ordinary bounded move using the visible contact geometry. For linear_push use exactly one waypoint, current_eef with reference=eef, orientation=preserve, and world offset_m setting the direction and maximum authorized travel. Current measured completion stops early; The controller may compile successive short IK segments from their actual entrances under this SAME total travel ceiling, remeasuring the SAME surface goal without another A call. Arrival at an internal segment does not finish the object interaction. Run without local detour or endpoint slack. Hinged motion needs an authored curved path."
                   },
                   "reference_target_id": {
                     "enum": [
@@ -2217,8 +2550,7 @@ If no function is needed, respond normally.
         }
       },
       "required": [
-        "status",
-        "reason"
+        "status"
       ],
       "additionalProperties": false,
       "allOf": [
@@ -2232,7 +2564,6 @@ If no function is needed, respond normally.
           },
           "then": {
             "required": [
-              "preconditions",
               "intent",
               "actions"
             ]

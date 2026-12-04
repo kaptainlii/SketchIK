@@ -56,26 +56,29 @@ def check_opening_owner(opening, packet):
         raise ValueError('Observed opening target_id is missing or does not match operation_reference_target_id')
 
 
+def binding_quaternion(orientation, state):
+    from .kinematics import quaternion, vector, rotation_from_directions
+    if isinstance(orientation,dict) and 'rpy_world_rad' in orientation:
+        return Rotation.from_euler('xyz',vector(orientation['rpy_world_rad'],3,'rpy_world_rad')).as_quat()
+    elif isinstance(orientation,dict) and 'rpy_delta_tool_rad' in orientation:
+        current=Rotation.from_quat(quaternion(state['quaternion_xyzw']))
+        delta=Rotation.from_euler('xyz',vector(orientation['rpy_delta_tool_rad'],3,'rpy_delta_tool_rad'))
+        return (current*delta).as_quat()
+    elif isinstance(orientation,dict):
+        return rotation_from_directions(orientation['finger_direction'],orientation['closing_axis'])
+    return quaternion(state['quaternion_xyzw'] if orientation=='preserve' else orientation)
+
+
 def compile_binding(binding, packet, resolve_frame, carried_local=None, cloud_views=None):
     """No task-specific coordinates; all references come from public evidence."""
     from .libero import back_project
-    from .kinematics import quaternion, vector, rotation_from_directions
+    from .kinematics import vector
     # Numeric callers may supply an explicit quaternion; model-facing
     # tools describe orientation through the declared structured schema.
     legacy=isinstance(binding.get('orientation'),list)
     Draft202012Validator(BINDING).validate({**binding,'orientation':'preserve'} if legacy else binding)
     state=packet['eef']
-    orientation=binding['orientation']
-    if isinstance(orientation,dict) and 'rpy_world_rad' in orientation:
-        quat=Rotation.from_euler('xyz',vector(orientation['rpy_world_rad'],3,'rpy_world_rad')).as_quat()
-    elif isinstance(orientation,dict) and 'rpy_delta_tool_rad' in orientation:
-        current=Rotation.from_quat(quaternion(state['quaternion_xyzw']))
-        delta=Rotation.from_euler('xyz',vector(orientation['rpy_delta_tool_rad'],3,'rpy_delta_tool_rad'))
-        quat=(current*delta).as_quat()
-    elif isinstance(orientation,dict):
-        quat=rotation_from_directions(orientation['finger_direction'],orientation['closing_axis'])
-    else:
-        quat=quaternion(state['quaternion_xyzw'] if orientation=='preserve' else orientation)
+    quat=binding_quaternion(binding['orientation'],state)
     rotation=Rotation.from_quat(quat).as_matrix()
     anchor=binding['anchor']
     opening=None
@@ -107,6 +110,14 @@ def compile_binding(binding, packet, resolve_frame, carried_local=None, cloud_vi
         if key not in allowed:raise ValueError('Select a pixel only on a supplied native RGB image')
         if 'pixel_xy' not in anchor:raise ValueError('image_point requires pixel_xy')
         point=back_project(resolve_frame(*key),anchor['pixel_xy'])
+        current = packet.get('revalidated_native_point')
+        if current is not None:
+            if (current['original_anchor'] != anchor or current['owner'] != packet.get('operation_reference_target_id')
+                    or current['source_step'] != packet['source_step']
+                    or not np.allclose(point, current['original_world_xyz_m'], atol=1e-8, rtol=0.)):
+                raise ValueError('Revalidated native point no longer matches the authored pixel or current state')
+            point = vector(current['world_xyz_m'], 3, 'current observed native point')
+            provenance.update(native_point_revalidation=current, carry_reference_eligible=False)
     else:
         index=anchor.get('opening_index')
         if index is None or index>=len(packet.get('observed_opening_frames',[])):

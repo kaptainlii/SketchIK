@@ -33,7 +33,8 @@ def save_planning_history(run, messages):
 
 
 def planning_dialogue(client, hub, messages, submit_tool, *, max_turns=40, max_tool_calls=100,
-                      allow_actions=False, extra_observation_tools=frozenset()):
+                      allow_actions=False, extra_observation_tools=frozenset(),
+                      exclusive_tools=frozenset(), optional_submission=False, exhausted=None):
     """Use phase-specific tools; action permission is explicit for initial observation."""
     if min(max_turns, max_tool_calls) < 1:
         raise ValueError('Planning budgets must be positive')
@@ -48,6 +49,7 @@ def planning_dialogue(client, hub, messages, submit_tool, *, max_turns=40, max_t
             if isinstance(call, dict) and isinstance(call.get('id'), str)}
     total_s = 0.
     call_count = 0
+    missing_native_calls = 0
     for turn in range(1, max_turns + 1):
         active_submit=deepcopy(submit_tool)
         parameters=active_submit['function']['parameters']
@@ -65,7 +67,9 @@ def planning_dialogue(client, hub, messages, submit_tool, *, max_turns=40, max_t
         total_s += elapsed
         message = response['message']
         calls = message.get('tool_calls') or []
-        if not calls and not hub.schemas:
+        if calls:
+            missing_native_calls = 0
+        if not calls and not hub.schemas and not response.get('native_tools_only'):
             # A single semantic-submission boundary may be returned as plain
             # JSON. Never interpret JSON content as a perception/motion tool.
             messages.append(message)
@@ -91,8 +95,27 @@ def planning_dialogue(client, hub, messages, submit_tool, *, max_turns=40, max_t
             return args,response,{'api_wall_s':total_s,'rounds':turn,'tool_calls':call_count,
                 'submission_transport':'assistant_json'}
         if not calls:
+            if optional_submission:
+                messages.append(message)
+                return None, response, {'api_wall_s':total_s,'rounds':turn,'tool_calls':call_count,
+                    'status':'no_observation_tool_requested'}
+            if not hub.schemas and response.get('native_tools_only') and response.get('finish_reason') == 'stop':
+                missing_native_calls += 1
+                messages.extend([message, {'role': 'user', 'content':
+                    f'No submission was saved. Submit {submission_name} using its native function call.'}])
+                hub.emit({'event': 'submission_schema_rejected', 'round': turn,
+                          'current_source_step': hub.robot.steps, 'robot_actions': 0,
+                          'reason': 'missing_native_tool_call', 'wall_s': elapsed,
+                          'usage': response.get('usage')})
+                if missing_native_calls >= 4:
+                    raise ProviderError('Four consecutive replies omitted the required native submission')
+                continue
             raise ProviderError('No tool call or sketch submitted; no automatic API retry')
         if call_count + len(calls) > max_tool_calls:
+            if optional_submission:
+                messages.append(message)
+                return None, response, {'api_wall_s':total_s,'rounds':turn,'tool_calls':call_count,
+                    'status':'observation_tool_budget_reached'}
             raise ProviderError('Grasp planning tool budget exhausted')
         parsed = []
         batch = set()
@@ -120,8 +143,12 @@ def planning_dialogue(client, hub, messages, submit_tool, *, max_turns=40, max_t
                     'error':'Submission source_step does not match the current physical step'}
             batch.add(identity)
             parsed.append((identity, name, args))
+        if len(parsed) > 1 and any(name in exclusive_tools for _, name, _ in parsed):
+            submission_errors[parsed[0][0]] = {'error_type':'exclusive_observation_tool',
+                'error':'Submit one observation sketch or finish the observation stage in a separate reply'}
         submissions = [v for v in parsed if v[1] == submission_name]
-        if len(submissions) > 1 or (submissions and parsed[-1][1] != submission_name):
+        if not (optional_submission and submission_errors) and (
+                len(submissions) > 1 or (submissions and parsed[-1][1] != submission_name)):
             raise ProviderError('Submit at most one final sketch, after any read-only calls in the batch')
         messages.append(message)
         hub.emit({'event':'grasp_planning_response','round':turn,'wall_s':elapsed,
@@ -167,4 +194,10 @@ def planning_dialogue(client, hub, messages, submit_tool, *, max_turns=40, max_t
                 raise ProviderError('Observation action result is failed or uncertain; no further action dispatched')
         if pictures:
             messages.append({'role':'user','content':pictures})
+        if exhausted is not None and exhausted():
+            return None, response, {'api_wall_s':total_s,'rounds':turn,'tool_calls':call_count,
+                'status':'observation_capture_budget_reached'}
+    if optional_submission:
+        return None, response, {'api_wall_s':total_s,'rounds':max_turns,'tool_calls':call_count,
+            'status':'observation_reply_budget_reached'}
     raise ProviderError('Grasp planning reply budget exhausted without a sketch')

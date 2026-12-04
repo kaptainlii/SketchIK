@@ -16,6 +16,7 @@ from .kinematics import RobotIK, joint_trajectory, quaternion, rotation_from_dir
 POSITION_TOLERANCE_M = .005
 ROTATION_TOLERANCE_RAD = math.radians(3)
 JOINT_TOLERANCE_RAD = .02
+SHORT_LANDING_MAX_HOLD_STEPS = 32
 
 
 def _position_tolerance(value):
@@ -23,6 +24,24 @@ def _position_tolerance(value):
             or not math.isfinite(value) or not 0 < value <= .02):
         raise ValueError('position_tolerance_m must be finite and within (0, .02]')
     return float(value)
+
+
+def short_landing_drop(prepared):
+    """Detect a short downward translation that starts inside its position tolerance."""
+    source = prepared['source_state']
+    waypoints = prepared['planned']['waypoints']
+    if source['gripper_command'] != 1. or len(waypoints) != 1 or 'position' not in waypoints[0]:
+        return None
+    goal = waypoints[0]
+    delta = np.asarray(goal['position']) - source['position']
+    drop = -float(delta[2])
+    if drop < .001 or np.linalg.norm(delta) > prepared['position_tolerance_m']:
+        return None
+    if np.linalg.norm(delta[:2]) > .25 * drop:
+        return None
+    turn = Rotation.from_quat(goal.get('quaternion_xyzw', source['quaternion_xyzw'])) * Rotation.from_quat(
+        source['quaternion_xyzw']).inv()
+    return drop if turn.magnitude() <= math.radians(.5) else None
 
 
 def _rotation_vector(value, name):
@@ -281,7 +300,7 @@ class MotionExecutor:
             'trajectory': trajectory.tolist(), 'settle_steps': settle_steps,
             'position_tolerance_m': position_tolerance_m})
 
-    def execute_prepared_motion(self, prepared):
+    def execute_prepared_motion(self, prepared, *, stop_condition=None, settle_short_landing=False):
         from .motion_record import validate_motion
         validate_motion(prepared, self.robot.state(), id(self))
         if getattr(self.robot, 'done', False):
@@ -290,11 +309,14 @@ class MotionExecutor:
         trajectory = np.asarray(prepared['trajectory'], float)
         if len(trajectory) + prepared['settle_steps'] > self.robot.max_steps - self.robot.steps:
             raise RuntimeError('Prepared motion no longer fits physical budget; no action dispatched')
+        drop = short_landing_drop(prepared) if settle_short_landing else None
+        short_landing = (prepared['source_state']['position'][2], .50 * drop) if drop is not None else None
         self.emit({**planned, 'compiled_motion_id': prepared['artifact_id']})
         result = self._track_joint_targets(trajectory, planned['target_position'],
             planned['target_quaternion_xyzw'], planned['joint_target_final'], prepared['settle_steps'],
             time.perf_counter()-planned['planning_wall_s'], planned['gripper_command'],
-            prepared['position_tolerance_m'], compiled_motion_id=prepared['artifact_id'])
+            prepared['position_tolerance_m'], compiled_motion_id=prepared['artifact_id'],
+            stop_condition=stop_condition, short_landing=short_landing)
         return result
 
     @staticmethod
@@ -303,11 +325,16 @@ class MotionExecutor:
                 'max_joint_rad': JOINT_TOLERANCE_RAD}
 
     def _track_joint_targets(self, trajectory, pos, quat, q, settle_steps, start, gripper_command,
-                             position_tolerance_m=POSITION_TOLERANCE_M, *, compiled_motion_id=None):
+                             position_tolerance_m=POSITION_TOLERANCE_M, *, compiled_motion_id=None,
+                             stop_condition=None, short_landing=None):
         position_tolerance_m = _position_tolerance(position_tolerance_m)
         execution_start = time.perf_counter()
         executed = 0
         recent = deque(maxlen=10)
+        landing_heights = deque(maxlen=10) if short_landing else None
+        landing_holds = 0
+        landing_end = 'settling_budget'
+        stopped = None
         from .motion_record import MotionTrace
         tracking = MotionTrace(self.robot.state(), q, getattr(self.robot, 'joint_names', ()))
         def sample(target, phase):
@@ -322,18 +349,37 @@ class MotionExecutor:
             if getattr(self.robot,'done',False):break
             self.robot.step(target)
             executed += 1
-            sample(target, 'trajectory')
+            state, *_ = sample(target, 'trajectory')
+            if stop_condition is not None and not getattr(self.robot,'done',False):
+                stopped = stop_condition(state)
+                if stopped is not None:
+                    break
         for _ in range(settle_steps):
-            if getattr(self.robot,'done',False):break
+            if stopped is not None or getattr(self.robot,'done',False):break
             current = self.robot.state()
             pe = np.linalg.norm(np.array(current["position"]) - pos)
             re = (Rotation.from_quat(current["quaternion_xyzw"]) * Rotation.from_quat(quat).inv()).magnitude()
             if (pe <= position_tolerance_m and re <= ROTATION_TOLERANCE_RAD
                     and np.max(np.abs(np.array(current["q"])-q)) <= JOINT_TOLERANCE_RAD):
-                break
+                if short_landing is None:
+                    break
+                if short_landing[0] - current['position'][2] >= short_landing[1]:
+                    landing_end = 'downward_travel_reached'
+                    break
+                if landing_holds >= SHORT_LANDING_MAX_HOLD_STEPS:
+                    landing_end = 'hold_budget'
+                    break
+                if len(landing_heights) == landing_heights.maxlen and landing_heights[0] - landing_heights[-1] < .00015:
+                    landing_end = 'no_recent_downward_progress'
+                    break
+                landing_holds += 1
             self.robot.step(q)
             executed += 1
-            sample(q, 'settling')
+            state, *_ = sample(q, 'settling')
+            if landing_heights is not None:
+                landing_heights.append(state['position'][2])
+            if stop_condition is not None and not getattr(self.robot,'done',False):
+                stopped = stop_condition(state)
         current = self.robot.state()
         pe = float(np.linalg.norm(np.array(current["position"]) - pos))
         re = float((Rotation.from_quat(current["quaternion_xyzw"]) * Rotation.from_quat(quat).inv()).magnitude())
@@ -346,7 +392,18 @@ class MotionExecutor:
                   "tracking_tolerances": self._tracking_tolerances(position_tolerance_m)}
         if compiled_motion_id is not None:
             result['compiled_motion_id'] = compiled_motion_id
-        if not result['converged'] and not getattr(self.robot, 'done', False):
+        if stopped is not None:
+            result['stop_evidence'] = stopped
+        if short_landing is not None:
+            if stopped is not None:
+                landing_end = 'interrupted'
+            elif getattr(self.robot, 'done', False):
+                landing_end = 'episode_ended'
+            result['placement_settling'] = {'within_tolerance_hold_steps': landing_holds,
+                'downward_travel_goal_m': short_landing[1],
+                'actual_downward_travel_m': short_landing[0] - current['position'][2],
+                'status': landing_end}
+        if not result['converged'] and stopped is None and not getattr(self.robot, 'done', False):
             progress = self._recent_progress(recent)
             result['motion_progress'] = progress
             result['continuation_goal'] = {'position':np.asarray(pos).tolist(),

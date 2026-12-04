@@ -297,8 +297,39 @@ def color_correspondences(old_xyz, old_rgb, current_xyz, current_rgb):
     return np.asarray(old_xyz)[keep],np.asarray(current_xyz)[match[keep]]
 
 
+def _confirm_feature_pose(best, competing, old, current):
+    """Resolve competing poses of one measured group with distinct native feature matches."""
+    if any(candidate['candidate_id'] != best['candidate_id'] for candidate in competing):
+        return None
+    keys = np.floor(np.c_[old, current] / .003).astype(np.int64)
+    _, indices = np.unique(keys, axis=0, return_index=True)
+    keys = keys[indices]
+    repeated = np.zeros(len(keys), dtype=bool)
+    for side in (slice(0, 3), slice(3, 6)):
+        _, reverse, counts = np.unique(keys[:, side], axis=0, return_inverse=True, return_counts=True)
+        repeated |= counts[reverse] > 1
+    indices = indices[~repeated]
+    old, current = old[indices], current[indices]
+    if len(old) < 6:
+        return None
+
+    def residual(pose):
+        return np.linalg.norm(old @ np.asarray(pose['rotation']).T + pose['translation_m'] - current, axis=1)
+
+    def spread(points):
+        return np.linalg.svd(points - points.mean(axis=0), compute_uv=False)[1] / np.sqrt(len(points))
+
+    matched = residual(best) <= .004
+    competing_counts = [int(np.count_nonzero(residual(pose)[matched] <= .012)) for pose in competing]
+    supported = (matched.sum() >= 6 and matched.mean() >= .80 and not any(competing_counts)
+                 and min(spread(old[matched]), spread(current[matched])) >= .003)
+    return {'status': 'confirmed' if supported else 'unresolved',
+        'distinct_feature_pairs': len(old), 'best_matched_pairs': int(matched.sum()),
+        'alternative_pairs_within_12mm': competing_counts}
+
+
 def register_object(old, sources, inspection, current_frames, resolve_frame, *, budget_s=8., search_xy_bounds=None,
-                    other_observed_points=None, other_component_bounds=()):
+                    other_observed_points=None, other_component_bounds=(), confirm_feature_pose=False):
     """No model/tool/robot calls. Failure/ambiguity returns no usable transform."""
     started = time.perf_counter()
     xyz, rgb, _ = voxel_samples(old['world_xyz_m'], old['rgb'])
@@ -359,6 +390,17 @@ def register_object(old, sources, inspection, current_frames, resolve_frame, *, 
     queue = []
     color_initializations = []
     for group, points, group_rgb in groups:
+        # Surface-only refinement can drift on partial/symmetric views. Keep
+        # each metric image-feature pose as an independent hypothesis, subject
+        # to the same surface, native-depth, budget and ambiguity checks below.
+        # An optimizer's last iterate must not erase a supported observation.
+        for rotation, translation in feature_seeds:
+            if time.perf_counter()-started > budget_s:
+                complete = False; break
+            evidence = fit_evidence(xyz, rgb, points, group_rgb, rotation, translation)
+            evidence.update(candidate_id='G'+str(group), hypothesis_source='native_rgbd_features')
+            hypotheses.append(evidence)
+        if not complete: break
         color_seeds=[]
         if not feature_seeds:
             a,b=color_correspondences(xyz,rgb,points,group_rgb)
@@ -405,12 +447,21 @@ def register_object(old, sources, inspection, current_frames, resolve_frame, *, 
             moved = xyz@np.asarray(item['rotation']).T+item['translation_m']
             if np.percentile(np.linalg.norm(moved-reference, axis=1), 90) > .008 and item['score'] >= best['score']-.06:
                 distinct.append(item)
-    accepted = bool(best and complete and not distinct)
+    confirmation = None
+    if (confirm_feature_pose and complete and distinct
+            and {view['camera'] for view in best['native_depth']
+                 if view['source_step'] == inspection['source_step'] and view['supported_pixels'] >= 30
+                 and view['support_fraction_of_testable'] >= .65} >= {'agentview', 'robot0_eye_in_hand'}):
+        confirmation = _confirm_feature_pose(best, distinct, pairs_old, pairs_new)
+    resolved = confirmation is not None and confirmation['status'] == 'confirmed'
+    accepted = bool(best and complete and (not distinct or resolved))
     return {'status': 'accepted' if accepted else 'unavailable',
-        'reason': ('supported_unique_fit' if accepted else 'search_budget_exhausted' if not complete else
+        'reason': ('supported_unique_fit_with_native_features' if resolved else
+            'supported_unique_fit' if accepted else 'search_budget_exhausted' if not complete else
             'ambiguous_pose_or_identity' if distinct else 'native_depth_inconsistent' if best else 'no_supported_fit'),
         'transform': {'rotation': best['rotation'], 'translation_m': best['translation_m']} if accepted else None,
         'best_hypothesis': best, 'competing_supported_poses': distinct[:3],
+        **({'pose_feature_confirmation': confirmation} if confirmation is not None else {}),
         'hypotheses': sorted(hypotheses, key=lambda item: -item['score'])[:6],
         'feature_correspondences': len(pairs_old), 'feature_initializations': len(feature_seeds),
         'current_groups_considered': len(groups), 'search_complete': complete,

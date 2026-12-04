@@ -37,7 +37,8 @@ def main():
         settings = load_settings(args.env_file)
         client = ChatClient(args.base_url or settings.get("SKETCHIK_BASE_URL"),
                             args.model or settings.get("SKETCHIK_MODEL"), settings.get("SKETCHIK_API_KEY"),
-                            args.reasoning_effort or settings.get("SKETCHIK_REASONING"), args.api_timeout)
+                            args.reasoning_effort or settings.get("SKETCHIK_REASONING"), args.api_timeout,
+                            api_format=settings.get('SKETCHIK_API_FORMAT') or 'chat_completions')
     root = Path(__file__).resolve().parents[2]
     run = root / "runs" / (time.strftime("%Y%m%dT%H%M%S") + "_" + args.command)
     run.mkdir(parents=True, exist_ok=False)

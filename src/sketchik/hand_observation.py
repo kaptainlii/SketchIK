@@ -14,23 +14,33 @@ from scipy.spatial.transform import Rotation
 
 def failed_goal_context(failure=None, outcome=None):
     """Select a recorded goal, never infer a new destination or failure cause."""
-    if failure:
+    def complete_pose(pose):
+        return pose and 'position' in pose and 'quaternion_xyzw' in pose
+
+    if failure and (failure.get('observed_route_rejection') or {}).get('command_index') != 0:
         audit=failure.get('compiled_from_selection') or {}
-        pose=failure.get('original_absolute_goal') or audit.get('compiled_pose')
-        if pose:
+        pose = next((goal for goal in (failure.get('original_absolute_goal'), audit.get('compiled_pose'))
+                     if complete_pose(goal)), None)
+        if pose is not None:
             return {'pose':pose,'failure_stage':failure.get('failure_stage'),
                 'failure_observed_step':(failure.get('actual_motion',{}).get('state') or {}).get('step',
                     audit.get('execution_source_step',audit.get('source_step'))),
                 'source':'current_recovery_failure','executed':failure.get('executed',False)}
     candidates=[]
     for motion in (outcome or {}).get('motions',[]):
-        if motion.get('converged') is False and motion.get('goal'):
+        if motion.get('converged') is False and complete_pose(motion.get('goal')):
             candidates.append({'pose':motion['goal'],'failure_stage':'motion',
                 'failure_observed_step':motion.get('actual_stop',{}).get('step'),
                 'source':'last_failed_stage_outcome','executed':True})
     for rejected in (outcome or {}).get('compile_rejections',[]):
-        if rejected.get('target_pose'):
-            candidates.append({'pose':rejected['target_pose'],'failure_stage':rejected.get('failure_stage'),
+        pose = rejected.get('target_pose')
+        overlap = rejected.get('observed_route_rejection') or {}
+        if overlap.get('command_index') == 0:
+            continue
+        if complete_pose(pose):
+            if overlap.get('endpoint_joint_target_rad') is not None:
+                pose = {**pose, 'joint_target': overlap['endpoint_joint_target_rad']}
+            candidates.append({'pose':pose,'failure_stage':rejected.get('failure_stage'),
                 'failure_observed_step':rejected.get('source_step'),
                 'source':'last_failed_stage_outcome','executed':False})
     return max(candidates,key=lambda item:item['failure_observed_step'] or -1) if candidates else None

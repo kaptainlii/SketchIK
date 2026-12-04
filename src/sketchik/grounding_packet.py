@@ -40,13 +40,14 @@ def table_window(points):
         z = (bins[candidate]+.5)*.005
         plane = points[abs(points[:, 2]-z)<.008]
         if len(plane)<100: continue
-        cells = np.unique(np.floor(plane[:, :2]/.015).astype(int), axis=0)
+        cells = np.floor(plane[:, :2]/.015).astype(int)
         origin, extent = cells.min(axis=0), np.ptp(cells,axis=0)+1
         if np.prod(extent)>2_000_000: continue
-        grid=np.zeros(tuple(extent),bool);grid[tuple((cells-origin).T)]=True
+        cells -= origin
+        # Repeated points in a cell set the same boolean without a row sort.
+        grid=np.zeros(tuple(extent),bool);grid[tuple(cells.T)]=True
         labels,_=label(binary_closing(grid,iterations=1))
-        plane_cells=np.floor(plane[:,:2]/.015).astype(int)-origin
-        memberships=labels[tuple(plane_cells.T)]
+        memberships=labels[tuple(cells.T)]
         sizes=np.bincount(memberships,minlength=int(labels.max())+1);sizes[0]=0
         if not sizes.max():continue
         component=int(sizes.argmax())
@@ -63,9 +64,38 @@ def table_window(points):
     return height,low-.03,high+.03
 
 
-def prepare_table_context(hub):
-    """Write one explicit whole-table handoff artifact for this episode."""
+def _table_source_samples(run, identity, camera, clearance, cache):
     from .perception import saved_frame
+    folder = run / 'observations' / identity
+    key = None
+    if cache is not None:
+        paths = (folder/'observation.json', folder/(camera+'.png'), folder/(camera+'.npz'))
+        stats = [path.stat() for path in paths]
+        key = (folder, camera, tuple((s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            for s in stats))
+        if key in cache:
+            return cache[key]
+    frame = saved_frame(run, identity, camera)
+    metadata = json.loads((folder/'observation.json').read_text())
+    state = metadata['state']
+    if state['step'] != frame['step']:
+        raise ValueError('Table RGB-D and robot state must share the saved source step')
+    calibration = next(item for item in metadata['cameras'] if item['camera'] == camera)
+    if any(not np.array_equal(frame[name], calibration[name]) for name in ('K', 'world_from_camera')):
+        raise ValueError('Table RGB-D calibration does not match its saved source observation')
+    xyz, rgb, uv = frame_points(frame)
+    # Keep the original two-pixel display grid and the per-source robot mask.
+    selected = (uv[:, 0] % 2 == 0) & (uv[:, 1] % 2 == 0)
+    xyz, rgb, uv = xyz[selected], rgb[selected], uv[selected]
+    selected = clearance.non_robot_mask(xyz, state)
+    samples = (frame['step'], xyz[selected], rgb[selected], uv[selected])
+    if cache is not None:
+        cache[key] = samples
+    return samples
+
+
+def prepare_table_context(hub, *, source_cache=None, overview_only=False):
+    """Write one explicit whole-table handoff artifact for this episode."""
     from .observed_clearance import ObservedClearance
     manifest=hub.run/'scan_evidence.json'
     start=time.perf_counter()
@@ -96,23 +126,11 @@ def prepare_table_context(hub):
     try:
         for source in sources:
             identity,camera=source['observation_id'],source['camera']
-            frame=saved_frame(hub.run,identity,camera)
-            metadata=json.loads((hub.run/'observations'/identity/'observation.json').read_text())
-            state=metadata['state']
-            if state['step']!=frame['step'] or source.get('source_step',frame['step'])!=frame['step']:
+            step, xyz, rgb, uv = _table_source_samples(hub.run, identity, camera, filter_, source_cache)
+            if source.get('source_step', step) != step:
                 raise ValueError('Table RGB-D and robot state must share the saved source step')
-            calibration=next(item for item in metadata['cameras'] if item['camera']==camera)
-            if any(not np.array_equal(frame[key],calibration[key]) for key in ('K','world_from_camera')):
-                raise ValueError('Table RGB-D calibration does not match its saved source observation')
-            xyz,rgb,uv=frame_points(frame)
-            # The native images and original complete fused scan remain intact.
-            # This display artifact uses a 2-pixel derived sampling grid.
-            selected=(uv[:,0]%2==0)&(uv[:,1]%2==0)
-            xyz,rgb,uv=xyz[selected],rgb[selected],uv[selected]
-            selected=filter_.non_robot_mask(xyz,state)
-            xyz,rgb,uv=xyz[selected],rgb[selected],uv[selected]
             chunks.append((xyz,rgb,uv,np.full(len(xyz),len(reports),np.uint16)))
-            reports.append({'observation_id':identity,'camera':camera,'source_step':frame['step']})
+            reports.append({'observation_id':identity,'camera':camera,'source_step':step})
     finally:filter_.set_state(actual)
     if derived is not None:manifest.write_text(json.dumps(derived,indent=2))
     xyz,rgb,uv,sids=map(np.concatenate,zip(*chunks))
@@ -121,8 +139,10 @@ def prepare_table_context(hub):
     xyz,rgb,uv,sids=xyz[selected],rgb[selected],uv[selected],sids[selected]
     np.savez(folder/'observed_table.npz',world_xyz_m=xyz,rgb=rgb,pixel_xy=uv,source_index=sids)
     from .cloud_selection import write_views
-    views=write_views(folder/'observed_table.npz',reports,folder,'table',(1,-1,.8),
-        role='historical whole table; moved object poses are stale',selectable=False)
+    eye = (1, -1, .8)
+    views=write_views(folder/'observed_table.npz',reports,folder,'table',eye,
+        role='historical whole table; moved object poses are stale',selectable=False,
+        directions=[('face', eye)] if overview_only else None,size=getattr(hub.robot,'size',1024))
     report={'cloud_image':views[0]['image_file'],'views':views,'point_cloud_file':str(folder/'observed_table.npz'),
         'sources':reports,'source_steps':sorted({s['source_step'] for s in reports}),
         'points':len(xyz),'observed_table_height_m':height,
@@ -267,7 +287,9 @@ def render_carried_surfaces(local, state, folder, rgb=None, hand_bounds=None, pa
     return picture
 
 
-def build_focused_context(hub, handoff, target_id, description, folder, *, active_views_only=False, selected_view=None, whole_object=False, view_prefix=None):
+def build_focused_context(hub, handoff, target_id, description, folder, *, active_views_only=False,
+                          selected_view=None, whole_object=False, view_prefix=None, analysis_cache=None,
+                          point_grid=None, alignment_planes=None):
     start = time.perf_counter()
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -371,6 +393,8 @@ def build_focused_context(hub, handoff, target_id, description, folder, *, activ
     robot_filter = ObservedClearance(ik)
     historical, current, source_reports = [], [], []
     protected={(v['observation_id'],v['camera']) for v in evidence}
+    sketch_regions = {(v['observation_id'],v['camera']):v['bounds_xyxy'] for v in evidence
+        if v.get('observation_sketch_context')}
     try:
         # Read the explicit episode handoff, retaining source frame/pixel IDs.
         # Avoid re-projecting the same recorded native views for every move.
@@ -405,7 +429,13 @@ def build_focused_context(hub, handoff, target_id, description, folder, *, activ
             mask = in_window(points, historical_bounds)
             if keep_fragment is not None:
                 selected=np.flatnonzero(mask)
-                mask[selected]&=keep_fragment(points[selected])
+                keep=keep_fragment(points[selected])
+                region=sketch_regions.get((source['observation_id'],source['camera']))
+                if region is not None:
+                    x0,y0,x1,y1=region
+                    pixels=uv[selected]
+                    keep |= (pixels[:,0]>=x0)&(pixels[:,0]<x1)&(pixels[:,1]>=y0)&(pixels[:,1]<y1)
+                mask[selected]&=keep
             points, colors, uv = points[mask], colors[mask], uv[mask]
             mask = robot_filter.non_robot_mask(points, state)
             points, colors, uv = points[mask], colors[mask], uv[mask]
@@ -431,21 +461,42 @@ def build_focused_context(hub, handoff, target_id, description, folder, *, activ
     now_xyz, now_rgb = _save_cloud(folder, 'current_surfaces', current)
     if len(now_xyz) < 32:
         raise FocusReferenceError('Current focused window has insufficient observed surfaces')
-    from .observed_dimensions import horizontal_layer_summary, write_measurement
+    from .observed_dimensions import horizontal_layer_summary, observed_surface_ranges, write_measurement
+    from .cloud_extents import summarize_components
     use_historical = invalidated is None and len(old_xyz) >= 32
-    layers = horizontal_layer_summary(old_xyz if use_historical else now_xyz)
+    analysed = old_xyz if use_historical else now_xyz
+    table_height = table.get('observed_table_height_m') if table_meta.exists() else None
+    shared = next(((layers, groups) for points, height, layers, groups in analysis_cache
+        if height == table_height and np.array_equal(points, analysed)), None) if analysis_cache is not None else None
+    if shared is None:
+        layers = horizontal_layer_summary(analysed)
+        groups = summarize_components(analysed, table_height=table_height)
+        if analysis_cache is not None:
+            analysis_cache.append((analysed, table_height, layers, groups))
+    else:
+        layers, groups = shared
     layer_sources = [v for v in source_reports if v['role'] ==
         ('historical_shape' if use_historical else 'current_surfaces')]
     layer_measurement = {'horizontal_layers': layers,
         'horizontal_layer_source_steps': sorted({int(v['source_step']) for v in layer_sources}),
         'horizontal_layer_scope': 'Measured visible horizontal surfaces in the operation ROI; no semantic floor/roof identity or usable cavity clearance certified',
         'horizontal_layer_geometry_group': 'historical' if use_historical else 'current'}
+    if use_historical and {'opening', 'interior_support'}.intersection(target.get('required_surfaces', [])):
+        region = np.stack(historical_bounds) + np.array([[-.04], [.04]])
+        samples = old_xyz
+        if table_meta.exists():
+            # Keep adjacent surfaces in this summary even when the display is
+            # filtered to fragments belonging to the requested object.
+            with np.load(table['point_cloud_file']) as data:
+                table_points = data['world_xyz_m']
+            samples = np.concatenate([old_xyz, table_points[in_window(table_points, region)]])
+        sample_steps = sorted(set(layer_measurement['horizontal_layer_source_steps'])
+            | set(table.get('source_steps', []) if table_meta.exists() else []))
+        layer_measurement['initial_operation_surface_ranges'] = observed_surface_ranges(
+            samples, region, sample_steps, kind='historical_scan')
     write_measurement(hub.run, target_id, layer_measurement)
-    from .cloud_extents import summarize_components
-    table_height = table.get('observed_table_height_m') if table_meta.exists() else None
-    extent_summary = summarize_components(old_xyz if use_historical else now_xyz,
-        table_height=table_height)
-    group_ids = extent_summary.pop('point_group_ids')
+    group_ids = groups['point_group_ids']
+    extent_summary = {key: value for key, value in groups.items() if key != 'point_group_ids'}
     extent_summary.update(source_steps=layer_measurement['horizontal_layer_source_steps'],
         geometry_group=layer_measurement['horizontal_layer_geometry_group'],
         axes='world_XYZ',semantic_identity_verified=False,
@@ -489,15 +540,21 @@ def build_focused_context(hub, handoff, target_id, description, folder, *, activ
     if not active_views_only or (invalidated is None and len(old_xyz)>=32):
         views+=write_views(folder/'historical_surfaces.npz',source_reports,folder,
             (view_prefix or target_id)+'_historical',eye,role='historical multiview surfaces',selectable=invalidated is None,
-            group_ids=group_ids if use_historical else None,directions=directions)
+            group_ids=group_ids if use_historical else None,directions=directions,size=getattr(hub.robot,'size',1024),
+            point_grid=point_grid)
     if not active_views_only or invalidated is not None or not views:
         views+=write_views(folder/'current_surfaces.npz',source_reports,folder,
             (view_prefix or target_id)+'_current',eye,role='current dual-view surfaces',selectable=True,
-            group_ids=group_ids if not use_historical else None,directions=directions)
-    focus_visibility=[]
+            group_ids=group_ids if not use_historical else None,directions=directions,size=getattr(hub.robot,'size',1024),
+            point_grid=point_grid)
+    focus_visibility=[]; labelled_clouds={}
     for view in views:
-        with np.load(view['cloud_file']) as data:
-            labelled=observed_region_mask(data['world_xyz_m'],primary_frame,primary['bounds_xyxy'])
+        cloud_file = view['cloud_file']
+        if cloud_file not in labelled_clouds:
+            with np.load(cloud_file) as data:
+                labelled_clouds[cloud_file] = observed_region_mask(
+                    data['world_xyz_m'], primary_frame, primary['bounds_xyxy'])
+        labelled = labelled_clouds[cloud_file]
         with np.load(view['index_map_file']) as data:
             indices=data['point_index'];valid=indices>=0
             visible=int(np.count_nonzero(labelled[indices[valid]]))
@@ -511,6 +568,11 @@ def build_focused_context(hub, handoff, target_id, description, folder, *, activ
     picture=Path(views[0]['image_file'])
     dimensions_file=hub.run/'dimensions.json'
     known=json.loads(dimensions_file.read_text()).get('objects',{}).get(target_id,{})
+    if whole_object:
+        from .surface_relations import observed_surface_relations
+        relations = observed_surface_relations(now_xyz, list(current_frames.values()),
+            source_step=description['source_step'], observation_id=current_id, alignment_planes=alignment_planes)
+        write_measurement(hub.run, target_id, {'observed_surface_relations': relations})
     if use_historical and 'initial_observed_shape' not in known:
         write_measurement(hub.run,target_id,{'initial_observed_shape':extent_summary,
             'initial_observed_shape_view':{'image_file':str(picture),

@@ -29,7 +29,7 @@ def validate_rectangle(bounds, shape):
 
 
 def inspect_snapshot(inputs, source_step, folder, *, non_robot_mask=None,
-                     table_height=None, render_images=True):
+                     table_height=None, render_images=True, sample_bounds_world=None):
     """Generate every local geometric candidate, without binding an object.
 
     inputs contain saved frames and A's native-image rectangles. Non-robot
@@ -51,6 +51,9 @@ def inspect_snapshot(inputs, source_step, folder, *, non_robot_mask=None,
         x0, y0, x1, y1 = bounds
         inside = ((uv[:, 0] >= x0) & (uv[:, 0] < x1) &
             (uv[:, 1] >= y0) & (uv[:, 1] < y1))
+        if sample_bounds_world is not None:
+            low, high = sample_bounds_world
+            inside &= np.all((xyz >= low) & (xyz <= high), axis=1)
         chunks.append((xyz[inside], rgb[inside], uv[inside],
             np.full(int(inside.sum()), source_id, np.uint16)))
         sources.append({'observation_id': value['observation_id'], 'camera': frame['camera'],
@@ -119,6 +122,8 @@ def inspect_snapshot(inputs, source_step, folder, *, non_robot_mask=None,
             'scope': 'Narrow measured tabletop band only; raw points stay saved. Not a semantic floor or cavity detector.'},
         'scope': 'Current native-image rectangles are search windows; G groups are visible geometric fragments, not object identities.',
         'semantic_identity_verified': False, 'complete_shape_known': False,
+        **({'sample_bounds_world_m': np.asarray(sample_bounds_world).tolist()}
+            if sample_bounds_world is not None else {}),
         'old_world_points_merged': False, 'sam_requests': 0,
         'view_eye_direction_world': (-np.asarray(inputs[0]['frame']['world_from_camera'])[:3, 2]).tolist(),
         'wall_s': time.perf_counter()-started}
@@ -136,7 +141,7 @@ def validate_selection(inspection, candidate_ids, source_step):
     return known
 
 
-def selected_geometry(inspection, candidate_ids, source_step, folder, prefix):
+def selected_geometry(inspection, candidate_ids, source_step, folder, prefix, *, size=1024):
     """Publish only A-selected visible samples; preserve exact native provenance."""
     from .cloud_selection import write_views
     known = validate_selection(inspection, candidate_ids, source_step)
@@ -163,7 +168,7 @@ def selected_geometry(inspection, candidate_ids, source_step, folder, prefix):
     eye = inspection['view_eye_direction_world']
     views = write_views(cloud, deepcopy(inspection['sources']), folder, prefix, eye,
         role='Current selected observed object/part; identity is an A judgment',
-        selectable=True, group_ids=ids)
+        selectable=True, group_ids=ids, size=size)
     xyz = arrays['world_xyz_m'][selected].astype(float)
     low, high = xyz.min(axis=0), xyz.max(axis=0)
     robust = np.percentile(xyz, [1, 99], axis=0)

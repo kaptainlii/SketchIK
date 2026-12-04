@@ -82,7 +82,10 @@ def save_snapshot(description, frames, folder):
     path = folder/'native_points.npz'
     before = time.perf_counter()
     np.savez(path, world_xyz_m=xyz, rgb=rgb, pixel_xy=pixels, source_index=camera_ids)
+    frame_size = frames[0]['depth_m'].shape
+    size = frame_size[0] if frame_size in ((256, 256), (512, 512)) else 1024
     record = {**content, 'snapshot_id': identity, 'point_count': len(xyz),
+        'projection_size': size,
         'cloud_file': str(path.resolve()), 'sources': sources,
         'measurement_kind': 'current_native_rgbd_only', 'historical_points_fused': False,
         'hidden_surfaces_completed': False, 'semantic_identity_verified': False,
@@ -99,6 +102,7 @@ def render_window(snapshot, bounds, directions, folder, prefix, *, target_hint=N
     if viewport_points is not None:
         corners = np.asarray(viewport_points)
     points, rgb = snapshot['world_xyz_m'], snapshot['rgb']
+    size = snapshot.get('projection_size', 1024)
     selected = np.flatnonzero(np.all((points >= bounds[0]) & (points <= bounds[1]), axis=1))
     local_points, local_rgb = points[selected], rgb[selected]
     retained = snapshot.get('retained_context')
@@ -136,7 +140,7 @@ def render_window(snapshot, bounds, directions, folder, prefix, *, target_hint=N
         identity = prefix+'_'+name
         if len(local_points) >= 30:
             picture, local_map, metadata = rasterize(local_points, local_rgb, mode='rgb',
-                eye=tuple(direction), footprint_pixels=footprint_pixels, viewport_points=corners)
+                eye=tuple(direction), footprint_pixels=footprint_pixels, viewport_points=corners, size=size)
             mapping = local_map.copy()
             painted = mapping >= 0
             mapping[painted] = row_lookup[local_map[painted]]
@@ -146,24 +150,24 @@ def render_window(snapshot, bounds, directions, folder, prefix, *, target_hint=N
                 mapping[:] = -1
                 if len(selected) >= 30:
                     measured, current_map, _ = rasterize(points[selected], rgb[selected], mode='rgb',
-                        eye=tuple(direction), footprint_pixels=footprint_pixels, viewport_points=corners)
+                        eye=tuple(direction), footprint_pixels=footprint_pixels, viewport_points=corners, size=size)
                     measured_pixels = current_map >= 0
                     combined = np.asarray(picture).copy()
                     combined[measured_pixels] = np.asarray(measured)[measured_pixels]
                     picture = Image.fromarray(combined)
                     mapping[measured_pixels] = selected[current_map[measured_pixels]]
         else:
-            picture = Image.new('RGB', (1024, 1024), (225, 225, 225))
+            picture = Image.new('RGB', (size, size), (225, 225, 225))
             ImageDraw.Draw(picture).text((18, 12), 'CURRENT region: insufficient visible measurements', fill='black')
-            mapping = np.full((1024, 1024), -1, np.int32)
+            mapping = np.full((size, size), -1, np.int32)
             metadata = {'mode': 'rgb', 'virtual_camera_eye_direction': list(direction),
                 'point_footprint_pixels': footprint_pixels, 'projection': 'orthographic',
                 'hidden_surface_completion': False}
         ImageDraw.Draw(picture).text((18, 30), identity+' / current samples; retained context is separate', fill='black')
         if retained is not None:
             draw = ImageDraw.Draw(picture)
-            draw.rectangle((0, 999, picture.width, picture.height), fill=(225, 225, 225))
-            draw.text((18, 1004),
+            draw.rectangle((0, size-25, picture.width, picture.height), fill=(225, 225, 225))
+            draw.text((18, size-20),
                 'RGB: observed / unchanged pose / supported prediction. Pale: unresolved history. Pointing: current RGB-D only.', fill='black')
         image_file, map_file = folder/(identity+'.png'), folder/(identity+'.npz')
         picture.save(image_file)
@@ -177,7 +181,7 @@ def render_window(snapshot, bounds, directions, folder, prefix, *, target_hint=N
             'role': 'Current visible operation region; identity applies only to an explicitly selected point',
             'image_file': str(image_file.resolve()), 'index_map_file': str(map_file.resolve()),
             'cloud_file': snapshot['cloud_file'], 'sources': snapshot['sources'],
-            'selectable': bool(np.any(mapping >= 0)), 'point_count': len(points), 'width': 1024, 'height': 1024,
+            'selectable': bool(np.any(mapping >= 0)), 'point_count': len(points), 'width': size, 'height': size,
             'projection_role': name, 'render_and_write_wall_s': time.perf_counter()-before, **metadata}
         (folder/(identity+'.json')).write_text(json.dumps(view, indent=2))
         views.append(view)

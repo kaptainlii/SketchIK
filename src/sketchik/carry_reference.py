@@ -5,6 +5,7 @@ All records are episode-local hypotheses, not attachment certificates.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 import numpy as np
@@ -29,11 +30,14 @@ def initialize_reference(record, local_xyz_m, rgb, grasp_epoch, point_ids, *, wo
         'local_xyz_m': points, 'original_local_xyz_m': points.copy(), 'rgb': None if rgb is None else np.asarray(rgb).copy()}
 
 
-def suspend(reference, source_step, reason, *, kind='depth_contradiction'):
+def suspend(reference, source_step, reason, *, kind='depth_contradiction', depth_support=None):
     """Keep the original samples, transform and first contradiction evidence."""
     if reference.get('validity') != 'suspended' or kind == 'relative_pose_changed':
         reference.update(validity='suspended', suspended_at_step=int(source_step),
             suspension_kind=kind, suspension_reason=str(reason))
+        reference.pop('suspended_depth_evidence', None)
+        if kind == 'depth_contradiction' and depth_support and depth_support.get('status') == 'contradicted':
+            reference['suspended_depth_evidence'] = {**deepcopy(depth_support), 'source_step': int(source_step)}
         reference.pop('reviewed_at_step', None)
         reference.pop('review_pose_relation', None)
 
@@ -57,10 +61,13 @@ def can_test(reference):
 
 
 def report(reference):
-    return {key: reference[key] for key in ('reference_id', 'grasp_epoch', 'relation_revision',
+    value = {key: reference[key] for key in ('reference_id', 'grasp_epoch', 'relation_revision',
         'validity', 'suspended_at_step', 'suspension_kind', 'suspension_reason',
         'reviewed_at_step', 'review_pose_relation', 'restored_at_step', 'reference_scope',
         'relocalized_at_step', 'relation_basis') if key in reference}
+    if reference.get('validity') == 'suspended' and 'suspended_depth_evidence' in reference:
+        value['suspended_depth_evidence'] = deepcopy(reference['suspended_depth_evidence'])
+    return value
 
 
 def active_reference(hub):
@@ -127,12 +134,63 @@ def pose_rebind_identity_error(reference, object_id, grasp_epoch, current_state)
     return None
 
 
+def automatic_carried_identity_error(reference, object_id, episode, current_state, declared):
+    """A retained targeted grasp can precede the next explicit A assessment."""
+    epoch = episode.get('grasp_epoch', 0)
+    error = pose_rebind_identity_error(reference, object_id, epoch, current_state)
+    if error is not None:
+        return error
+    if declared is not None:
+        return None if declared == object_id else 'current_held_identity_not_this_object'
+
+    event = episode.get('last_gripper_event') or {}
+    claim = episode.get('a_held_claim') or {}
+    contact = episode.get('initial_grasp_contact') or {}
+    closed_at = event.get('source_step')
+    if (event.get('command') == 'close' and event.get('object_id') == object_id
+            and event.get('grasp_epoch') == epoch and isinstance(closed_at, int)
+            and reference.get('source_step') == closed_at
+            and (not claim or isinstance(claim.get('source_step'), int) and claim['source_step'] < closed_at)
+            and not episode.get('contact_warning')
+            and not (contact.get('active') and contact.get('status') == 'contradicted')):
+        return None
+    return 'current_held_identity_not_this_object'
+
+
+def measured_pad_region_support(registration, inspection, current_state, pads, world):
+    """Require fresh samples of the winning fit in the measured grasp region."""
+    from scipy.spatial import cKDTree
+    from scipy.spatial.transform import Rotation
+
+    best = registration['best_hypothesis']
+    group = int(best['candidate_id'][1:])
+    with np.load(inspection['point_group_ids_file']) as source:
+        selected = source['point_group_ids'] == group
+    with np.load(inspection['cloud_file']) as source:
+        observed = source['world_xyz_m'][selected]
+    rotation = Rotation.from_quat(current_state['quaternion_xyzw']).as_matrix()
+    origin = np.asarray(current_state['position'])
+    pads = np.asarray(pads, dtype=float)
+    pads = pads[np.argsort(pads[:, 0, 0])]
+    # Close to the two inner pad faces, over their shared pad footprint.
+    low = np.r_[pads[0, 1, 0], pads[:, 0, 1:].max(axis=0)] - .004
+    high = np.r_[pads[1, 0, 0], pads[:, 1, 1:].min(axis=0)] + .004
+    local = (observed - origin) @ rotation
+    near = observed[np.all((local >= low) & (local <= high), axis=1)]
+    transform = registration['transform']
+    predicted = world @ np.asarray(transform['rotation']).T + transform['translation_m']
+    matched = near[cKDTree(predicted).query(near, distance_upper_bound=.006)[0] < .006]
+    cells = np.unique(np.floor(matched / .003).astype(np.int64), axis=0)
+    return {'supported': len(cells) >= 4, 'matched_cells': int(len(cells)),
+        'measured_samples': int(len(near)), 'holding_certified': False}
+
+
 def relocalization_readiness(reference, *, object_id, grasp_epoch, explicit_pose_rebind,
-                             point_set_scope, current_state):
+                             point_set_scope, current_state, automatic_pad_support=False):
     reason = pose_rebind_identity_error(reference, object_id, grasp_epoch, current_state)
     if reason:
         return reason
-    if explicit_pose_rebind is not True:
+    if explicit_pose_rebind is not True and automatic_pad_support is not True:
         return 'explicit_current_pose_rebind_required'
     if point_set_scope != 'one_rigid_object':
         return 'selected_patch_is_mixed_or_unknown'
@@ -144,7 +202,8 @@ def relocalization_readiness(reference, *, object_id, grasp_epoch, explicit_pose
 
 
 def relocalize_reference(reference, *, object_id, grasp_epoch, explicit_pose_rebind,
-                         point_set_scope, registration, frozen_world_xyz_m, current_state):
+                         point_set_scope, registration, frozen_world_xyz_m, current_state,
+                         automatic_pad_support=False):
     """Opt-in pose revision of the same frozen samples within one grasp.
 
     Internal numerical evidence only. This does not identify an object, certify
@@ -156,7 +215,7 @@ def relocalize_reference(reference, *, object_id, grasp_epoch, explicit_pose_reb
         'robot_actions': 0, 'agent_requests': 0, 'holding_certified': False}
     reason = relocalization_readiness(reference, object_id=object_id, grasp_epoch=grasp_epoch,
         explicit_pose_rebind=explicit_pose_rebind, point_set_scope=point_set_scope,
-        current_state=current_state)
+        current_state=current_state, automatic_pad_support=automatic_pad_support)
     if reason:
         return unavailable(reason)
     if (registration.get('status') != 'accepted' or
@@ -205,16 +264,17 @@ def relocalize_reference(reference, *, object_id, grasp_epoch, explicit_pose_reb
     # All validation precedes the single relation update. Original samples, IDs,
     # colors, source capture step and reference identity remain unchanged.
     previous = {key: reference[key] for key in ('relation_revision', 'validity',
-        'suspended_at_step', 'suspension_kind', 'suspension_reason') if key in reference}
+        'suspended_at_step', 'suspension_kind', 'suspension_reason', 'suspended_depth_evidence') if key in reference}
     previous.update(retired_at_step=int(current_state['step']),
         local_points_sha256=hashlib.sha256(reference['local_xyz_m'].tobytes()).hexdigest())
     reference.setdefault('relation_history', []).append(previous)
     reference.update(local_xyz_m=updated, relation_revision=reference['relation_revision']+1,
         source_world_to_eef_rotation=(Rotation.from_quat(quat).as_matrix().T@rotation).tolist(),
         validity='active', relocalized_at_step=int(current_state['step']),
-        relation_basis='Explicit current clean-patch RGB-D registration of original samples',
+        relation_basis=('Automatic current RGB-D registration of original samples with measured pad-region support'
+            if automatic_pad_support else 'Explicit current clean-patch RGB-D registration of original samples'),
         rigid_attachment_verified=False)
-    for key in ('suspended_at_step', 'suspension_kind', 'suspension_reason',
+    for key in ('suspended_at_step', 'suspension_kind', 'suspension_reason', 'suspended_depth_evidence',
             'reviewed_at_step', 'review_pose_relation', 'restored_at_step'):
         reference.pop(key, None)
     return {'status': 'relocalized', 'reference_id': reference['reference_id'],

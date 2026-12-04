@@ -5,13 +5,35 @@ filter. Unknown surfaces and continuous swept-volume guarantees are absent.
 """
 from __future__ import annotations
 
+from copy import copy
+from time import perf_counter
+
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError, cKDTree
+from scipy.spatial.transform import Rotation
 
 from .scene_cloud import frame_points
 
 
-def visible_reference_support(points, frames, tolerance_m=.012):
+def _depth_residual(frame, points):
+    """Measured minus predicted depth at the projection of each world point."""
+    transform = frame['world_from_camera']
+    local = (points - transform[:3, 3]) @ transform[:3, :3]
+    projected = local @ frame['K'].T
+    indices = np.flatnonzero(local[:, 2] > .04)
+    uv = np.rint(projected[indices, :2] / projected[indices, 2, None]).astype(int)
+    depth = frame['depth_m']
+    inside = np.all((uv >= 0) & (uv < depth.shape[::-1]), axis=1)
+    x, y = uv[inside].T
+    indices = indices[inside]
+    measured = depth[y, x]
+    valid = np.isfinite(measured) & (measured > 0.)
+    residual = np.full(len(points), np.nan)
+    residual[indices[valid]] = measured[valid] - local[indices[valid], 2]
+    return residual
+
+
+def visible_reference_support(points, frames, tolerance_m=.012, *, non_robot_mask=None):
     """Compare only currently testable front surfaces, not all historical views."""
     tested=np.zeros(len(points),bool);supported=np.zeros(len(points),bool);reports=[]
     for frame in frames:
@@ -27,11 +49,25 @@ def visible_reference_support(points, frames, tolerance_m=.012):
         front=np.full(height*width,np.inf);np.minimum.at(front,pixels,z)
         measured=depth[uv[:,1],uv[:,0]]
         # Hidden backs, unknown depth and nearer foreground occluders are not failures.
-        eligible=(z<=front[pixels]+.004)&np.isfinite(measured)&(measured>0)&(measured>=z-tolerance_m)
+        known_front=(z<=front[pixels]+.004)&np.isfinite(measured)&(measured>0)
+        eligible=known_front&(measured>=z-tolerance_m)
         agree=eligible&(np.abs(measured-z)<=tolerance_m)
+        robot_depth_points = 0
+        if non_robot_mask is not None and np.any(agree):
+            # At similar depths, an arm or finger could look like support for
+            # the held surface. Identify the measured hit at the actual pixel.
+            slots = np.flatnonzero(agree)
+            pixel_rays = np.column_stack((uv[slots], np.ones(len(slots)))) @ np.linalg.inv(frame['K']).T
+            hits = (pixel_rays * measured[slots, None]) @ transform[:3, :3].T + transform[:3, 3]
+            robot = slots[~non_robot_mask(hits)]
+            robot_depth_points = len(robot)
+            eligible[robot] = False
+            agree[robot] = False
         tested[ids[eligible]]=True;supported[ids[agree]]=True
         reports.append({'camera':frame.get('camera'),'source_step':frame.get('step'),
-            'testable_points':int(eligible.sum()),'supported_points':int(agree.sum())})
+            'testable_points':int(eligible.sum()),'supported_points':int(agree.sum()),
+            'foreground_occluded_points':int((known_front & (measured<z-tolerance_m)).sum()),
+            'near_reference_robot_depth_points':robot_depth_points})
     count=int(tested.sum());ratio=float(supported[tested].mean()) if count>=25 else None
     return {'method':'current_depth_with_self_and_foreground_occlusion',
         'testable_points':count,'supported_points':int((supported&tested).sum()),
@@ -99,6 +135,8 @@ class ObservedClearance:
         self.source_reports = []
         self.source_frames = []
         self.carried_local = None
+        self._carried_search = None
+        self._matched_carried = None
         self._reset_carried_proxy()
 
     def _reset_carried_proxy(self, reason='no_current_carried_surfaces'):
@@ -154,7 +192,8 @@ class ObservedClearance:
             ('depth_m','world_from_camera','K','camera','step')})
         xyz, rgb, pixels = frame_points(frame)
         # Derived checking grid only; every native RGB-D/XYZ remains saved.
-        grid=(pixels[:, 0] % 4 == 0) & (pixels[:, 1] % 4 == 0)
+        stride = {(256, 256): 1, (512, 512): 2}.get(np.asarray(frame['depth_m']).shape, 4)
+        grid=(pixels[:, 0] % stride == 0) & (pixels[:, 1] % stride == 0)
         xyz,rgb=xyz[grid],rgb[grid]
         self.set_state(state)
         tree = cKDTree(xyz)
@@ -166,7 +205,8 @@ class ObservedClearance:
         self.points = np.concatenate([self.points, xyz[~removed]])
         self.colors = np.concatenate([self.colors,rgb[~removed]])
         self.source_reports.append({'camera': frame['camera'], 'source_step': frame['step'],
-                                    'sampled_points': len(xyz), 'robot_points_removed': int(removed.sum())})
+                                    'sampled_points': len(xyz), 'robot_points_removed': int(removed.sum()),
+                                    'pixel_stride': stride})
 
     def non_robot_mask(self, points, state, margin=.012):
         """Remove only known robot surfaces at the source frame's robot pose."""
@@ -180,12 +220,17 @@ class ObservedClearance:
 
     def build(self):
         keys = np.floor(self.points/.004).astype(np.int32)
-        _, indices = np.unique(keys, axis=0, return_index=True)
+        # Stable XYZ order preserves the first observed sample (including its color) per voxel.
+        order = np.lexsort((keys[:, 2], keys[:, 1], keys[:, 0]))
+        ordered = keys[order]
+        first_in_voxel = np.ones(len(order), dtype=bool)
+        first_in_voxel[1:] = np.any(ordered[1:] != ordered[:-1], axis=1)
+        indices = order[first_in_voxel]
         self.colors = self.colors[indices] if self.colors is not None and len(self.colors)==len(self.points) else None
         self.points = self.points[indices]
         self.tree = cKDTree(self.points)
         return {'obstacle_points': len(self.points), 'margin_m': self.margin_m,
-                'sources': self.source_reports, 'sampling': '4-pixel native grid then 4mm voxel',
+                'sources': self.source_reports, 'sampling': 'native pixel stride recorded per source, then 4mm voxel',
                 'hidden_obstacles_checked': False, 'robot_geometry': 'robot-only known convex hulls/primitives'}
 
     def separate_carried_surfaces(self, state, reference_local=None, reference_step=None,
@@ -199,6 +244,7 @@ class ObservedClearance:
         from scipy.sparse.csgraph import connected_components
         self.carried_local=None
         self.carried_rgb=None
+        self._matched_carried = None
         self._reset_carried_proxy()
         self.set_state(state)
         origin, rotation=self.ik.fk(state['q'])
@@ -215,7 +261,8 @@ class ObservedClearance:
             support=float(np.mean(self.tree.query(sample, distance_upper_bound=.012)[0]<.012))
             matched=cKDTree(expected).query(self.points, distance_upper_bound=.012)[0]<.012
             frames=getattr(self,'source_frames',[])
-            visible=visible_reference_support(expected,frames) if frames else None
+            visible=visible_reference_support(expected,frames,
+                non_robot_mask=lambda hits: self.non_robot_mask(hits, state, margin=.001)) if frames else None
             rejected=(visible['status']=='contradicted' if visible is not None else
                 support<.25 or np.count_nonzero(matched)<25)
             if rejected:
@@ -227,6 +274,8 @@ class ObservedClearance:
             self.carried_rgb=None if reference_rgb is None else np.asarray(reference_rgb).copy()
             self._build_carried_proxy()
             remove=matched if visible is None or visible['status']=='supported' else np.zeros(len(matched),bool)
+            if visible is not None and visible['status'] == 'supported':
+                self._matched_carried = (self.points[remove], None if self.colors is None else self.colors[remove])
             self.points=self.points[~remove]
             if self.colors is not None:self.colors=self.colors[~remove]
             self.tree=cKDTree(self.points)
@@ -311,57 +360,318 @@ class ObservedClearance:
             'carried_volume_proxy':self.carried_proxy_info,
             'meaning':'Current observed carry surfaces; a rigid match is an observation association hypothesis, not complete shape or attachment certification. No GT.'}
 
-    def check_q(self, q):
+    def recheck_carried_geometry(self, state, history):
+        """Reassociate current held samples without changing the retained grasp."""
+        from .object_registration import refine
+        from .perception import CAMERAS
+
+        if self._matched_carried is None or self.carried_local is None:
+            return None, {'status': 'no_supported_carry_reference'}
+        views = {frame['camera']: frame for frame in self.source_frames if frame['step'] == state['step']}
+        if set(views) != set(CAMERAS):
+            return None, {'status': 'missing_current_independent_views'}
+        if not history or any(prior['step'] >= state['step'] for prior, _ in history):
+            return None, {'status': 'missing_earlier_depth_evidence'}
+        front, wrist = (views[camera] for camera in CAMERAS)
+        self.set_state(state)
+        origin, rotation = self.ik.fk(state['q'])
+        expected = self.carried_local @ rotation.T + origin
+        matched, matched_colors = self._matched_carried
+        wrist_only = ((np.abs(_depth_residual(wrist, matched)) <= 1.e-5)
+                      & ~(np.abs(_depth_residual(front, matched)) <= 1.e-5))
+        audit = {'fit_points': int(wrist_only.sum())}
+        if audit['fit_points'] < 25:
+            return None, {**audit, 'status': 'insufficient_wrist_samples'}
+        turn, offset = refine(expected, matched[wrist_only], np.eye(3), np.zeros(3))
+        shift = float(np.linalg.norm(origin @ turn.T + offset - origin))
+        angle = float(np.rad2deg(Rotation.from_matrix(turn).magnitude()))
+        audit.update(translation_m=shift, rotation_deg=angle)
+        if shift > .010 or angle > 8.:
+            return None, {**audit, 'status': 'fit_outside_bounds'}
+        aligned = expected @ turn.T + offset
+        before, after = [], []
+        for view in (front, wrist):
+            for cloud, reports in ((expected, before), (aligned, after)):
+                result = visible_reference_support(cloud, (view,),
+                    non_robot_mask=lambda hits: self.non_robot_mask(hits, state, margin=.001))
+                reports.append(result['support_fraction'])
+        audit.update(depth_support_before=dict(zip(CAMERAS, before)), depth_support_after=dict(zip(CAMERAS, after)))
+        if (any(value is None or value < .80 for value in after)
+                or any(old is not None and new + .05 < old for old, new in zip(before, after))):
+            return None, {**audit, 'status': 'independent_depth_does_not_support_fit'}
+        tree = cKDTree(aligned)
+        restored = tree.query(matched, distance_upper_bound=.012)[0] >= .012
+        candidate = copy(self)
+        candidate.points = np.concatenate([self.points, matched[restored]])
+        candidate.colors = None if self.colors is None else np.concatenate(
+            [self.colors, matched_colors[restored]])
+        candidate.tree = cKDTree(candidate.points)
+        candidate.carried_local = (aligned - origin) @ rotation
+        candidate._build_carried_proxy()
+        if candidate.carried_proxy is None:
+            return None, {**audit, 'status': 'held_volume_unavailable'}
+        candidate._matched_carried = matched[~restored], None if matched_colors is None else matched_colors[~restored]
+        reviewed, association = candidate.review_carried_samples(state, history)
+        return reviewed if reviewed is not None else candidate, {
+            **audit, 'status': 'independent_depth_supports_fit', 'carry_association': association,
+            'new_held_samples': association.get('reassociated_samples', 0),
+            'restored_obstacle_samples': int(restored.sum()), 'history_steps': [prior['step'] for prior, _ in history]}
+
+    def review_carried_samples(self, state, history):
+        """Reassociate only near-surface hits observed moving with the same closed grasp."""
+        from .perception import CAMERAS
+
+        audit = {'status': 'carry_history_unavailable', 'source_step': state['step']}
+        views = {frame['camera']: frame for frame in self.source_frames if frame['step'] == state['step']}
+        if (state['gripper_command'] != 1. or set(views) != set(CAMERAS)
+                or self._matched_carried is None or self.carried_proxy is None or len(history) < 2):
+            return None, audit
+        front, wrist = (views[camera] for camera in CAMERAS)
+        origin, rotation = self.ik.fk(state['q'])
+        prior_surface = cKDTree(self.carried_local @ rotation.T + origin)
+        nearby = np.flatnonzero(prior_surface.query(self.points, distance_upper_bound=.018)[0] < .018)
+        points = self.points[nearby]
+        local = (points - origin) @ rotation
+        allowed = (_convex_mesh_inside(local, self.carried_proxy['equations'], 0.)
+                   & (np.abs(_depth_residual(wrist, points)) <= .001)
+                   & ~(_depth_residual(front, points) > .008))
+        nearby, points, local = nearby[allowed], points[allowed], local[allowed]
+        fixed = np.zeros(len(points), dtype=bool)
+        followed = np.zeros_like(fixed)
+        matches = []
+        try:
+            for prior, frames in history:
+                if prior['step'] >= state['step'] or prior['gripper_command'] != 1.:
+                    continue
+                if {frame['camera']: frame['step'] for frame in frames} != dict.fromkeys(CAMERAS, prior['step']):
+                    continue
+                prior_views = {frame['camera']: frame for frame in frames}
+                fixed |= np.logical_or.reduce([np.abs(_depth_residual(frame, points)) <= .003 for frame in frames])
+                prior_rotation = Rotation.from_quat(prior['quaternion_xyzw']).as_matrix()
+                there = local @ prior_rotation.T + prior['position']
+                supported = ((np.abs(_depth_residual(prior_views[CAMERAS[1]], there)) <= .004)
+                             & ~(_depth_residual(prior_views[CAMERAS[0]], there) > .008)
+                             & (np.linalg.norm(there - points, axis=1) >= .030)
+                             & self.non_robot_mask(there, prior, margin=.008))
+                for previous_xyz, previous_support in matches:
+                    followed |= (supported & previous_support
+                                 & (np.linalg.norm(there - previous_xyz, axis=1) >= .030))
+                matches.append((there, supported))
+        finally:
+            self.set_state(state)
+        matched = nearby[followed & ~fixed]
+        audit.update(status='no_confirmed_carried_samples',
+                     prior_measured_world_hits=int(np.count_nonzero(fixed)),
+                     candidate_samples=len(nearby), history_steps=[prior['step'] for prior, _ in history])
+        if not len(matched):
+            return None, audit
+        keep = np.ones(len(self.points), dtype=bool)
+        keep[matched] = False
+        revised = copy(self)
+        revised.points = self.points[keep]
+        revised.tree = cKDTree(revised.points)
+        old_held, old_colors = self._matched_carried
+        if self.colors is not None:
+            revised.colors = self.colors[keep]
+            old_colors = None if old_colors is None else np.vstack((old_colors, self.colors[matched]))
+        revised._matched_carried = (np.vstack((old_held, self.points[matched])), old_colors)
+        audit.update(status='same_grasp_motion_supported', reassociated_samples=len(matched))
+        return revised, audit
+
+    def trajectory_overlap_evidence(self, source_state, trajectory, *, max_samples=16, budget_s=.050):
+        """Bounded diagnostics for the exact sampled commands, without a motion decision."""
+        start = perf_counter()
+        if (self.tree is None or not len(self.points) or not self.source_reports
+                or any(report['source_step'] != source_state['step'] for report in self.source_reports)):
+            return {'status': 'current_observed_scene_unavailable'}
+        # Index 0 uses the real entrance pose. Subsequent indices address the
+        # sealed command array, including the last command if budget permits.
+        indices = np.unique(np.linspace(0, len(trajectory), min(max_samples, len(trajectory) + 1), dtype=int))
+        model, data = self.ik.model, self.ik.data
+        arm_bodies = set(model.jnt_bodyid[np.isin(model.jnt_qposadr, self.ik.q_index)])
+        shapes = [(shape, int(model.geom_bodyid[shape['index']])) for shape in self.shapes if shape['collision']
+                  and int(model.geom_bodyid[shape['index']]) in self.moving_bodies]
+        reports, tested = {}, []
+        qpos = data.qpos.copy()
+        try:
+            self.set_state(source_state)
+            for index in indices:
+                if perf_counter() - start >= budget_s:
+                    break
+                if index:
+                    self.ik.fk(trajectory[index - 1])
+                for shape, body in shapes:
+                    location = data.geom_xpos[shape['index']]
+                    radius = sum(shape['size'][:2]) if shape['kind'] == 3 else shape['radius']
+                    neighbors = np.asarray(self.tree.query_ball_point(location, radius), dtype=int)
+                    if len(neighbors) < 3:
+                        continue
+                    hits = self.points[neighbors[self.inside(shape, self.points[neighbors], 0.)]]
+                    if len(hits) < 3:
+                        continue
+                    name = model.body(body).name
+                    report = reports.setdefault(name, {'part': name, 'first_sample_index': int(index),
+                        'part_role': 'arm' if body in arm_bodies else 'tool',
+                        'observed_point_world_m': hits[0].tolist(), 'observed_voxels': len(hits)})
+                    if index and index == len(trajectory):
+                        report['endpoint_observed_point_world_m'] = hits[0].tolist()
+                tested.append(int(index))
+        finally:
+            data.qpos[:] = qpos
+            self.ik.fk(qpos[self.ik.q_index])
+        return {'status': 'sampled' if len(tested) == len(indices) else 'time_budget_reached',
+            'sample_indices': tested, 'command_count': len(trajectory),
+            'endpoint_sampled': bool(len(trajectory) and tested and tested[-1] == len(trajectory)),
+            'scene_sources': self.source_reports, 'parts_with_overlap': list(reports.values()),
+            'wall_s': perf_counter() - start,
+            'scope': 'Overlap with currently observed surface voxels at sampled robot poses only. '
+                     'Unseen areas, between-sample motion and physical contact are unknown.'}
+
+    def _nearest_carried_contacts(self, carried, obstacles, tree, origin, rotation):
+        radius_m = .002
+        local = self.carried_local
+        if len(local) < 1024:
+            distances, indices = tree.query(carried, distance_upper_bound=radius_m)
+            hits = np.flatnonzero(distances < radius_m)
+            return hits, indices[hits], distances[hits]
+
+        cache = self._carried_search
+        if cache is None or cache[0] is not local:
+            center = (local.min(axis=0) + local.max(axis=0)) / 2
+            extent = float(np.linalg.norm(local - center, axis=1).max())
+            cache = self._carried_search = (local, cKDTree(local), center, extent)
+        _, index, center, extent = cache
+
+        # Leave round-off room when transforming the preliminary query into tool coordinates.
+        prefilter_radius = radius_m + 1e-10
+        nearby = tree.query_ball_point(origin + rotation @ center, extent + prefilter_radius)
+        if not nearby:
+            return np.empty(0, dtype=int), np.empty(0, dtype=int), np.empty(0)
+        local_obstacles = (obstacles[nearby] - origin) @ rotation
+        matches = index.query_ball_point(local_obstacles, prefilter_radius, return_sorted=False)
+        candidates = np.unique(np.fromiter((point for neighbors in matches for point in neighbors), dtype=int))
+        # Obtain the original nearest-index order and exact world distance for the witnesses.
+        distances, indices = tree.query(carried[candidates], distance_upper_bound=radius_m)
+        hit = distances < radius_m
+        return candidates[hit], indices[hit], distances[hit]
+
+    def check_q(self, q, *, support_contact=None, describe_carried_proxy=False):
         if self.tree is None: raise ValueError('Obstacle grid not built')
-        proxy_check={'carried_volume_proxy_checked':False,
-            'carried_volume_proxy':getattr(self,'carried_proxy_info',{'available':False,'status':'unavailable','reason':'not_built'})}
-        self.ik.fk(q)
+        origin, rotation = self.ik.fk(q)
         for shape in self.shapes:
             if not shape['collision'] or int(self.ik.model.geom_bodyid[shape['index']]) not in self.moving_bodies:
                 continue
+            radius = sum(shape['size'][:2]) if shape['kind'] == 3 else shape['radius']
             indices = np.asarray(self.tree.query_ball_point(self.ik.data.geom_xpos[shape['index']],
-                                                           shape['radius']+self.margin_m), int)
+                                                           radius+self.margin_m), int)
             if len(indices):
                 occupied = indices[self.inside(shape, self.points[indices], self.margin_m)]
                 if len(occupied) >= 3:
+                    witnesses = self.points[occupied[:3]]
+                    separation = self.witness_separation_direction(shape, witnesses)
                     return {'observed_clearance_passed': False, 'robot_geom_id': shape['index'],
                             'robot_geom_name': self.ik.model.geom(shape['index']).name,
                             'observed_points_in_expanded_robot': int(len(occupied)),
-                            'example_world_xyz_m': self.points[occupied[:3]].tolist(),**proxy_check}
+                            'example_world_xyz_m': witnesses.tolist(),
+                            **({'separation_direction_world': separation.tolist()}
+                               if separation is not None else {}), **self._carried_check_summary()}
+        return self.check_carried_pose(origin, rotation, support_contact=support_contact,
+                                       describe_carried_proxy=describe_carried_proxy)
+
+    def _carried_check_summary(self):
+        return {'carried_volume_proxy_checked': False,
+                'carried_volume_proxy': getattr(self, 'carried_proxy_info',
+                    {'available': False, 'status': 'unavailable', 'reason': 'not_built'})}
+
+    def check_carried_pose(self, origin, rotation, *, support_contact=None, describe_carried_proxy=False):
+        """Screen the held volume at a Cartesian pose before spending an IK solve."""
+        proxy_check = self._carried_check_summary()
+        if describe_carried_proxy and support_contact is not None:
+            raise ValueError('Proxy point indices require the unfiltered scene')
         if self.carried_local is not None:
-            origin,rotation=self.ik.fk(q)
             carried=self.carried_local@rotation.T+origin
-            distances,nearest=self.tree.query(carried)
-            if np.count_nonzero(distances<.002)>=3:
-                witnesses=np.flatnonzero(distances<.002)[:3]
+            obstacles, tree = self.points, self.tree
+            if support_contact and support_contact['contact_expected']:
+                foot_low, foot_high = np.asarray(support_contact['footprint_xy_world_m'])
+                z_low, z_high = support_contact['support_z_range_m']
+                low, high = carried.min(axis=0), carried.max(axis=0)
+                centre = (low + high) / 2
+                close_to_target = np.linalg.norm(centre[:2] - (foot_low + foot_high) / 2) <= .008
+                if close_to_target and z_high - .002 <= low[2] <= z_high + .006:
+                    nearby = self.tree.query_ball_point(centre, np.linalg.norm(high - low) / 2 + .003)
+                    obstacles = self.points[nearby]
+                    under_object = np.all((obstacles[:, :2] >= np.maximum(low[:2], foot_low) - .001)
+                        & (obstacles[:, :2] <= np.minimum(high[:2], foot_high) + .001), axis=1)
+                    polygon = support_contact.get('support_polygon_world_xy_halfspaces')
+                    if polygon is not None:
+                        planes = np.asarray(polygon)
+                        under_object &= np.all(obstacles[:, :2] @ planes[:, :2].T + planes[:, 2] <= .001, axis=1)
+                    on_support = (obstacles[:, 2] >= z_low - .001) & (obstacles[:, 2] <= z_high + .001)
+                    obstacles = obstacles[~(under_object & on_support)]
+                    tree = cKDTree(obstacles)
+            near, nearest, distances = self._nearest_carried_contacts(carried, obstacles, tree, origin, rotation)
+            _, independent = np.unique(nearest, return_index=True)
+            if len(independent) >= 3:
+                witnesses = np.sort(independent)[:3]
                 return {'observed_clearance_passed':False,'carried_observed_surface_near_obstacle':True,
-                    'near_points':int(np.count_nonzero(distances<.002)),
+                    'near_points':len(near),
+                    'independent_obstacle_points':len(independent),
                     'near_point_distance_threshold_m':.002,
                     'near_point_witnesses':[{
                         'predicted_carried_world_xyz_m':carried[index].tolist(),
-                        'observed_obstacle_world_xyz_m':self.points[nearest[index]].tolist(),
-                        'distance_m':float(distances[index])} for index in witnesses],
+                        'observed_obstacle_world_xyz_m':obstacles[obstacle].tolist(),
+                        'distance_m':float(distance)} for index, obstacle, distance in
+                        zip(near[witnesses], nearest[witnesses], distances[witnesses])],
                     'complete_shape_checked':False,'rigid_attachment_verified':False,**proxy_check}
             proxy=getattr(self,'carried_proxy',None)
             if proxy is not None:
                 proxy_check['carried_volume_proxy_checked']=True
+                if describe_carried_proxy:
+                    proxy_check['carried_proxy_occupancy'] = {}
                 centre=origin+rotation@proxy['centre']
-                indices=np.asarray(self.tree.query_ball_point(centre,proxy['radius']),int)
+                indices=np.asarray(tree.query_ball_point(centre,proxy['radius']),int)
                 if len(indices):
                     # Transform obstacles into the CURRENT tool frame. The
                     # hull fills cavities (e.g. a cup interior); it is a
                     # conservative checking proxy, not observed true volume.
-                    local=(self.points[indices]-origin)@rotation
+                    local=(obstacles[indices]-origin)@rotation
                     equations=proxy['equations']
-                    inside=np.all(local@equations[:,:3].T+equations[:,3]<=0,axis=1)
+                    inside=_convex_mesh_inside(local, equations, 0.)
                     occupied=indices[inside]
+                    if describe_carried_proxy and len(occupied):
+                        if len(occupied) > 256:
+                            proxy_check['carried_proxy_occupancy'] = None
+                        else:
+                            depth = -np.max(local[inside] @ equations[:, :3].T + equations[:, 3], axis=1)
+                            proxy_check['carried_proxy_occupancy'] = dict(zip(occupied.tolist(), depth.tolist()))
                     if len(occupied)>=3:
                         return {'observed_clearance_passed':False,'carried_convex_proxy_contains_obstacle':True,
                             'observed_points_inside_carried_proxy':int(len(occupied)),
                             'obstacle_point_rejection_threshold':3,
-                            'example_world_xyz_m':self.points[occupied[:3]].tolist(),
+                            'example_world_xyz_m':obstacles[occupied[:3]].tolist(),
                             'complete_shape_checked':False,'rigid_attachment_verified':False,**proxy_check}
         return {'observed_clearance_passed': True,**proxy_check}
+
+    def witness_separation_direction(self, shape, witnesses):
+        """Translate the robot face away from nearby obstacle points."""
+        index, data = shape['index'], self.ik.data
+        rotation = data.geom_xmat[index].reshape(3, 3)
+        local = (witnesses - data.geom_xpos[index]) @ rotation
+        if shape['kind'] == 7:
+            planes = shape['equations']
+            faces = np.argmax(local @ planes[:, :3].T + planes[:, 3], axis=1)
+            normals = planes[faces, :3]
+        elif shape['kind'] == 6:
+            axes = np.argmax(np.abs(local) - shape['size'], axis=1)
+            signs = np.sign(local[np.arange(len(axes)), axes])
+            normals = np.eye(3)[axes] * signs[:, None]
+        else:
+            return None
+        average = normals.mean(axis=0)
+        length = np.linalg.norm(average)
+        if length < .95 or np.min(normals @ (average / length)) < .95:
+            return None
+        return -(average / length) @ rotation.T
 
     def check_path(self, start, solutions):
         previous = np.asarray(start)

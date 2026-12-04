@@ -39,6 +39,8 @@ class RequestRecovery:
         self.poll_s = poll_s
         self.pauses = self.resumes = 0
         self.pause_wall_s = 0.
+        self.pause_intervals = []
+        self.failed_network_intervals = []
 
     def measured_state(self):
         state = self.robot_state()
@@ -48,6 +50,11 @@ class RequestRecovery:
     def wait_for_resume(self, error, messages, tools):
         from .planning import save_planning_history
         self.pauses += 1
+        metadata=getattr(error,'response_metadata',{})or{}
+        if metadata.get('transport_failure')is True:
+            start,end=metadata.get('request_started_perf'),metadata.get('failed_at_perf')
+            if isinstance(start,(int,float))and isinstance(end,(int,float))and end>=start:
+                self.failed_network_intervals.append((start,end))
         pause = self.folder/f'pause_{self.pauses:04d}'
         pause.mkdir(exist_ok=False)
         before = self.measured_state()
@@ -61,6 +68,9 @@ class RequestRecovery:
             'failed_request_sha256': self.client.last_request_metadata.get('body_sha256'),
             'message_count': len(messages), 'tool_count': len(tools or []),
             'error_type': type(error).__name__, 'http_status': error.response_metadata.get('http_status'),
+            'transport_failure':metadata.get('transport_failure')is True,
+            'failed_network_interval_perf':list(self.failed_network_intervals[-1])
+                if metadata.get('transport_failure')is True and self.failed_network_intervals else None,
             'automatic_retries': 0, 'operator_resumed_requests': self.resumes,
             'scope': 'Live process only. No environment reconstruction, camera motion or action replay.'}
         write_state(pause/'checkpoint.json', state)
@@ -72,6 +82,7 @@ class RequestRecovery:
         command_file = pause/'command.json'
         heartbeat = time.monotonic()
         wait_started = heartbeat
+        interval_started=time.perf_counter()
         try:
             while True:
                 if command_file.exists():
@@ -105,6 +116,7 @@ class RequestRecovery:
             raise
         finally:
             self.pause_wall_s += time.monotonic()-wait_started
+            self.pause_intervals.append((interval_started,time.perf_counter()))
 
 
 def submit_command(run, action):

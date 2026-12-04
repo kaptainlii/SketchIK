@@ -11,6 +11,7 @@ import time
 import numpy as np
 
 from .agent import ChatClient, load_settings, transcript_copy, TrialClient
+from .episode_prompt import task_instructions
 from .planning import planning_dialogue, save_planning_history, image_part
 from .geometry_journal import GeometryJournal
 from .scene_cloud import save_scene, region_points
@@ -20,6 +21,7 @@ from .timing import timed, timings_for
 from .tools import ToolHub, public
 
 PROTOCOL_VERSION = 72
+DEFAULT_OBSERVATION_SIZE = 512
 
 
 def semantic_observation_description(description):
@@ -34,10 +36,14 @@ def semantic_observation_description(description):
 
 def semantic_display_annotation(metadata):
     """The visible compass is sufficient for A's qualitative directions."""
-    return {key:deepcopy(metadata[key]) for key in (
+    result = {key:deepcopy(metadata[key]) for key in (
         'panel_bounds_xyxy','annotation_pixels_not_surface','projection',
         'observed_surface_evidence') if key in metadata} | {
         'direction_reference':'WORLD compass shown in this image; direction only, no point or metric scale.'}
+    if metadata.get('compact_compass'):
+        result['world_axis_viewer_relation'] = {
+            name: axis['viewer_relation'] for name, axis in metadata['axes'].items()}
+    return result
 
 
 class ObservationHub(ToolHub):
@@ -149,7 +155,7 @@ def compact_view_feedback(result):
 
 
 class ProgramObservationHub(ObservationHub):
-    """A names missing surfaces; only Python chooses and executes camera poses."""
+    """Pre-manipulation RGB-D with program-checked automatic and Agent-selected views."""
     def scene_picture(self, scene):
         # A judges visible surfaces from native RGB. Numeric cloud artifacts
         # remain complete locally for the execution grounding packet.
@@ -241,27 +247,66 @@ def append_robot_physical_facts(hub,messages):
     return facts
 
 
+def return_and_prepare_table(hub, source_cache, *, overview_only=False):
+    """Fuse frozen scan frames during return using a separate FK data buffer."""
+    from .grounding_packet import prepare_table_context
+    options = {'source_cache': source_cache}
+    if overview_only:
+        options['overview_only'] = True
+    ik = getattr(getattr(hub, 'executor', None), 'ik', None)
+    if not hasattr(ik, 'model') or not (hub.run/'scan_evidence.json').is_file():
+        returned = reset_observation_arm(hub)
+        return returned, prepare_table_context(hub, **options)
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy, deepcopy
+    from types import SimpleNamespace
+    import mujoco
+
+    worker_ik = copy(ik)
+    worker_ik.data = mujoco.MjData(ik.model)
+    scan_end = deepcopy(hub.robot.state())
+    worker_hub = SimpleNamespace(run=hub.run, executor=SimpleNamespace(ik=worker_ik),
+        robot=SimpleNamespace(state=lambda: scan_end, size=getattr(hub.robot, 'size', 1024)))
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        table_job = worker.submit(prepare_table_context, worker_hub, **options)
+        returned = reset_observation_arm(hub)
+        joined = time.perf_counter()
+        table = table_job.result()
+    hub.emit({'event': 'table_fusion_joined_after_return', 'source_step': hub.robot.steps,
+        'wait_after_return_s': time.perf_counter()-joined, 'table_wall_s': table['wall_s'] if table else None})
+    return returned, table
+
+
 def table_observation(client,hub,messages,*,max_turns,max_tool_calls):
     from .table_scan import run_table_scan
     from .grounding_packet import prepare_table_context
     from .scene_catalog import (build_scene_catalog,public_catalog,binding_schema,bind_requirements)
-    from .guided_observation import run_guided_observation,interior_patches
+    from .guided_observation import run_guided_observation
     from .stage_context import ACQUISITION_RECORD
     (hub.run/'a_scan_tools.json').write_text('[]')
-    result,pictures=run_table_scan(hub)
-    reset,home_pictures=reset_observation_arm(hub)
+    adaptive = getattr(hub, 'adaptive_table_scan', False)
+    program_only = getattr(hub, 'program_supplements_only', True)
+    result,pictures = run_table_scan(hub, adaptive=True) if adaptive else run_table_scan(hub)
+    if adaptive and result.get('status') == 'stopped_after_view_failure':
+        raise RuntimeError('Table camera motion failed before task binding')
+    if result.get('sources'):
+        (hub.run/'scan_evidence.json').write_text(json.dumps({'sources': result['sources'],
+            'selection': 'Frozen scan captures; return RGB-D is saved separately as current evidence.'}, indent=2))
+    table_source_cache = {}
+    (reset,home_pictures),table=return_and_prepare_table(hub, table_source_cache)
     pictures.extend(home_pictures)
     result.update(source_step=hub.robot.steps,reset=reset)
-    table=prepare_table_context(hub)
-    if table is None:raise ValueError('Fixed scan produced no measured table context')
+    if table is None:raise ValueError('Scan produced no measured table context')
     hub.scene_catalog=catalog=build_scene_catalog(hub)
+    prompt = (Path(__file__).resolve().parents[2]/'prompts/table_scan_review.md').read_text()
+    base_prompt, _, observation_sketch_prompt = prompt.partition('<!-- observation-sketches -->\n')
     # An acquisition request is historical user context once the batch ends.
     # Keeping it as another system instruction made its obsolete tool/parameter
     # restrictions compete with the execution phase before the first checkpoint.
     messages.append({'role':'user','content':json.dumps({
         'phase':'initial_acquisition_request',
         'scope':'Only the following submit_scene_requirements request; expires when the acquisition batch ends. Retained later as historical context.',
-        'instruction':(Path(__file__).resolve().parents[2]/'prompts/table_scan_review.md').read_text()},
+        'instruction':base_prompt if program_only else base_prompt + observation_sketch_prompt},
         ensure_ascii=False)})
     messages.append({'role':'user','content':[{'type':'text','text':json.dumps({
         'phase':ACQUISITION_RECORD,'kind':'baseline_catalog','instruction':
@@ -271,68 +316,113 @@ def table_observation(client,hub,messages,*,max_turns,max_tool_calls):
         'G labels are observed geometric fragments, not object identities: touching objects can merge '
         'and one object can split. Bind ALL task contact objects/parts to one or more component_ids; '
         'several parts may share a G. Choose required_surfaces and missing_surfaces. '
-        'Use source_regions only if a necessary part is missing from the catalog. No contact pixels, '
-        'camera poses, plan or coverage certification now. The program will acquire complementary '
-        'real views in one bounded batch, then return all target geometry for semantic review and sketch. '
+        'Use source_regions only if a necessary part is missing from the catalog. The program will acquire '
+        'complementary views. ' + ('Complementary camera poses are chosen by the program in this run. '
+            if program_only else 'Request the observation-sketch stage if choosing a viewing side yourself can help. ')
         ,'catalog':public_catalog(catalog)},ensure_ascii=False)},
         *(image_part(Path(view['image_file'])) for view in catalog['views']),*pictures]})
     hub.schemas=[];hub.validators={}
     tool={'type':'function','function':{'name':'submit_scene_requirements',
         'description':'Bind all task contact parts to measured scene groups and name missing surfaces. Program chooses cameras.',
-        'parameters':binding_schema(catalog)}}
+        'parameters':binding_schema(catalog, allow_observation_sketches=not program_only)}}
     (hub.run/'a_tools.json').write_text(json.dumps([tool],indent=2))
     requirements,response,timing=planning_dialogue(client,hub,messages,tool,
         max_turns=max_turns,max_tool_calls=max_tool_calls)
     if requirements['source_step']!=hub.robot.steps:raise ValueError('Scene binding source state is stale')
     handoff=bind_requirements(requirements,catalog)
-    batch,pictures=run_guided_observation(hub,catalog,handoff,**getattr(hub,'supplement_budgets',{}))
+    budgets = dict(getattr(hub, 'supplement_budgets', {}))
+    budgets['reserve_agent_view'] = not program_only
+    batch,pictures=run_guided_observation(hub,catalog,handoff,**budgets)
     if batch['status']=='stopped_after_motion_failure':
         raise RuntimeError('Supplemental camera motion did not converge; stop before manipulation')
-    if batch['robot_actions']:
-        reset,home=reset_observation_arm(hub)
-        pictures.extend(home);timing['supplement_reset_wall_s']=reset['wall_s']
-    if batch['observation_ids']:
+    messages.append({'role':'user','content':[{'type':'text','text':json.dumps({
+        'phase':ACQUISITION_RECORD,'kind':'supplement_result','instruction':
+        'Actual automatic supplemental views and their acquisition feedback. Geometry scores do not identify the needed surface. '
+            + ('Review any gaps using the captured evidence.' if program_only else
+               'The same agent may be offered a bounded observation-only sketch stage before manipulation.'),
+        'feedback':compact_view_feedback(batch)},ensure_ascii=False)},*pictures]})
+    capture_ids = list(batch['observation_ids'])
+    agent_captures = []
+    remaining_views = batch.get('max_views', 4)-batch['captured_views']
+    turns = min(max_turns-timing.get('rounds',0), remaining_views+2)
+    calls = min(max_tool_calls-timing.get('tool_calls',0), remaining_views+2)
+    if not program_only and min(remaining_views, turns, calls) > 0 and (
+            requirements.get('request_observation_sketches') or any(
+                attempt.get('requested') and (not attempt.get('preferred_interior_wrist')
+                    if attempt['need'] == 'interior_support'
+                    else attempt['acquisition_status'] != 'improved_ready_for_review')
+                for attempt in batch.get('attempts', []))):
+        from .observation_sketch import run_observation_sketches
+        agent_captures, review, observation_tools = run_observation_sketches(client,hub,catalog,handoff,messages,
+            max_captures=remaining_views,max_ik_candidates=batch.get('max_ik_candidates',8),
+            max_turns=turns,max_tool_calls=calls)
+        timing['agent_observation'] = review
+        for key in ('api_wall_s', 'rounds', 'tool_calls'):
+            timing[key] = timing.get(key,0) + review[key]
+        capture_ids.extend(v['observation_id'] for v in agent_captures)
+        (hub.run/'a_scan_tools.json').write_text(json.dumps(observation_tools,indent=2))
+    if capture_ids:
         manifest=hub.run/'scan_evidence.json'
         evidence=json.loads(manifest.read_text())
         known={(v['observation_id'],v['camera']) for v in evidence['sources']}
-        for identity in batch['observation_ids']:
+        for identity in dict.fromkeys(capture_ids):
             metadata=json.loads((hub.run/'observations'/identity/'observation.json').read_text())
             for camera in ('agentview','robot0_eye_in_hand'):
                 if (identity,camera) not in known:
                     evidence['sources'].append({'observation_id':identity,'camera':camera,
                         'source_step':metadata['source_step']})
         manifest.write_text(json.dumps(evidence,indent=2))
-        prepare_table_context(hub)
+    fused = None
+    if batch['robot_actions'] or agent_captures:
+        if capture_ids:
+            (reset,home),fused=return_and_prepare_table(hub, table_source_cache, overview_only=True)
+        else:
+            reset,home=reset_observation_arm(hub)
+        messages.append({'role':'user','content':home})
+        timing['supplement_reset_wall_s']=reset['wall_s']
+    elif capture_ids:
+        fused = prepare_table_context(hub, source_cache=table_source_cache, overview_only=True)
+    if capture_ids:
+        catalog['refined_views'] = (fused or {}).get('views', [])[:1]
+        if catalog['refined_views']:
+            messages.append({'role':'user','content':[{'type':'text','text':json.dumps({
+                'phase':ACQUISITION_RECORD,'kind':'refined_table',
+                'observation_ids':capture_ids,'instruction':
+                'Updated measured whole-table projection includes successful supplemental shots. '
+                'The baseline G-labelled images and their point anchors keep the original mapping.'})},
+                image_part(Path(catalog['refined_views'][0]['image_file']))]})
     messages.append({'role':'user','content':[{'type':'text','text':json.dumps({
-        'phase':ACQUISITION_RECORD,'kind':'supplement_result','instruction':
-        'The program acquisition batch has ended; the initial acquisition-only request is now historical. '
-        'Use the tools supplied for the current execution phase, not submit_scene_requirements. '
-        'These are actual new images. Acquisition quality '
-        'and IK convergence do not certify an interior/contact surface. Geometry follows, then confirm '
-        'actual coverage and choose the first stage together. No additional observation loop. '
-        ,'feedback':compact_view_feedback(batch)},ensure_ascii=False)},*pictures]})
-    hub.initial_preview_sources={}
-    for item in handoff['objects']:
-        components=[catalog['components'][key] for key in item['component_ids']]
-        patches=interior_patches(components) if 'interior_support' in item['required_surfaces'] else []
-        refs=patches or [ref for component in components for ref in component['sources']
-            if ref['observation_id'] in batch['observation_ids']]
-        if refs:
-            ref=refs[0]
-            hub.initial_preview_sources[item['object_id']]={**{key:ref[key] for key in
-                ('observation_id','camera','bounds_xyxy')},'surface_role':'overall_shape',
-                'visible_evidence':'Program-selected actual evidence window; A must confirm semantic surface.'}
-    hub.initial_supplement_ids=batch['observation_ids']
+        'phase':ACQUISITION_RECORD,'kind':'acquisition_finished',
+        'instruction':'The initial acquisition-only request is now historical. Use the tools supplied for the '
+            'current execution phase and the final measured target views.'})}]})
+    hub.initial_interior_wrist_views = {
+        target: attempt['preferred_interior_wrist']['observation_id']
+        for attempt in batch.get('attempts', []) if 'preferred_interior_wrist' in attempt
+        for target in attempt['object_ids']}
+    from .guided_observation import measured_patch_quality
+    for captured in agent_captures:
+        target, identity = captured['object_id'], captured['observation_id']
+        item = next(item for item in handoff['objects'] if item['object_id']==target)
+        if {'opening','interior_support'}.intersection(item['required_surfaces']):
+            components = [catalog['components'][key] for key in item['component_ids']]
+            old = hub.initial_interior_wrist_views.get(target)
+            quality = measured_patch_quality(components,identity,camera='robot0_eye_in_hand')
+            if quality >= .5 and (old is None or quality > measured_patch_quality(components,old,camera='robot0_eye_in_hand')):
+                hub.initial_interior_wrist_views[target] = identity
+    hub.initial_supplement_ids=capture_ids
     handoff['source_step']=hub.robot.steps
     (hub.run/'scene_catalog/catalog_after_acquisition.json').write_text(json.dumps(catalog,indent=2))
     interfaces=hub.run/'interfaces.json'
     if interfaces.exists():
         data=json.loads(interfaces.read_text());data['a_scene_requirements']=tool['function']['parameters']
         interfaces.write_text(json.dumps(data,indent=2))
-    return handoff,response,{**timing,'mode':'full_table_catalog_and_adaptive_supplement',
+    scan_timing = {'table_scan_wall_s': result['wall_s'],
+        'table_scan_strategy': 'adaptive' if adaptive else 'fixed', 'table_scan_agent_requests': 0}
+    if not adaptive:
+        scan_timing.update(fixed_scan_agent_requests=0, fixed_scan_wall_s=result['wall_s'])
+    return handoff,response,{**timing,**scan_timing,'mode':'full_table_catalog_and_adaptive_supplement',
         'supplement_batches':1,'supplement_wall_s':batch['wall_s'],
-        'supplement_captured_views':batch['captured_views'],
-        'fixed_scan_agent_requests':0,'fixed_scan_wall_s':result['wall_s'],
+        'supplement_captured_views':len(capture_ids),'agent_observation_captured_views':len(agent_captures),
         'initial_reset_wall_s':result['reset']['wall_s'],'captured_table_views':result['captured_views']}
 
 
@@ -387,6 +477,22 @@ def package_handoff(hub, handoff):
     write_dimensions(hub, handoff['objects'])
     from .grounding_packet import prepare_cavity_dimensions
     prepare_cavity_dimensions(hub,handoff)
+    from .opening_dimensions import measure_saved_opening
+    from .observed_dimensions import write_measurement
+    from .perception import saved_frame
+    for item in handoff['objects']:
+        opening = next((source for source in item['evidence']
+            if source.get('surface_role') == 'opening' and source.get('rim_pixels_xy')), None)
+        if opening is None:
+            continue
+        try:
+            frame = saved_frame(hub.run, opening['observation_id'], opening['camera'])
+            measurement = measure_saved_opening(hub, [{**opening, 'frame': frame}], opening)
+        except ValueError as exc:
+            write_measurement(hub.run, item['object_id'], {'opening_measurement_status': str(exc)})
+        else:
+            write_measurement(hub.run, item['object_id'], {'opening_cross_sections': measurement,
+                'opening_measurement_status': 'measured_visible_opening'})
     packet = {'task': hub.robot.metadata['task_language'], **handoff,
               'geometry': hub.journal.data['objects'], 'observations': hub.journal.data['observations'],
               'coverage_checked_by': 'Agent A; semantic judgment, not simulator truth',
@@ -426,26 +532,37 @@ def make_task_client(args, folder, settings=None):
         timeout=getattr(args, 'api_timeout_s', 180.),
         max_tokens=getattr(args, 'api_max_tokens', None), stream=getattr(args, 'api_stream', False),
         budget_field=getattr(args, 'api_budget_field', 'max_tokens'),
+        api_format=settings.get('SKETCHIK_API_FORMAT') or 'chat_completions',
         transport_dir=Path(folder)/'a_transport', **common)
 
 
 def run(args):
     root = Path(__file__).resolve().parents[2]
+    size = getattr(args, 'observation_size', DEFAULT_OBSERVATION_SIZE)
+    measured_landings = getattr(args, 'measured_landing_heights', False)
+    if measured_landings and not getattr(args, 'local_transit_detours', False):
+        raise ValueError('Measured landing heights require --local-transit-detours')
     folder = args.output.resolve()
     folder.mkdir(exist_ok=False)
     begin = time.perf_counter()
-    robot = history = video = hub = usage = request_recovery = None
+    robot = history = video = hub = usage = request_recovery = client_a = None
     messages = []
+    local_transit_detours = getattr(args, 'local_transit_detours', False)
+    motion_mode = 'ik_with_local_detours' if local_transit_detours else 'ik_only'
     report = {'status': 'started', 'object_gt_used': False,
               'completion_diagnostic': getattr(args, 'completion_diagnostic', False),
-              'motion_check_mode': 'ik_only', 'observed_collision_checks_enabled': False,
-              'automatic_network_retries': 0, 'automatic_collision_planning': False,
+              'motion_check_mode': motion_mode, 'observed_collision_checks_enabled': local_transit_detours,
+              'automatic_network_retries': 0, 'automatic_collision_planning': local_transit_detours,
               'a_per_primitive_approval': False, 'single_agent_direct_actions': True,
+              'local_transit_detours': local_transit_detours,
+              'measured_landing_heights': measured_landings,
               'protocol_version': PROTOCOL_VERSION}
     (folder/'execution_mode.json').write_text(json.dumps({
-        'motion_check_mode': 'ik_only', 'observed_collision_checks_enabled': False,
+        'motion_check_mode': motion_mode, 'observed_collision_checks_enabled': local_transit_detours,
+        'native_observation_size': size,
         'full_pose_ik': True, 'joint_limits_checked': True, 'strict_fk_retained': True,
-        'task_success_from_commands': False}, indent=2))
+        'task_success_from_commands': False, 'local_transit_detours': local_transit_detours,
+        'measured_landing_heights': measured_landings}, indent=2))
     (folder/'session.json').write_text(json.dumps({
         'protocol_version': PROTOCOL_VERSION, 'episode_id': folder.name,
         'entrypoint': 'sketchik.task_trial',
@@ -457,7 +574,8 @@ def run(args):
                       'async_next_sketch_planning': getattr(args, 'async_planning', False),
                       'model_calls_serial': True,
                       'max_route_points': getattr(args, 'max_route_points', 6),
-                      'motion_check_mode': 'ik_only', 'per_primitive_model_call': False,
+                      'motion_check_mode': motion_mode, 'observed_collision_checks_enabled': local_transit_detours,
+                      'per_primitive_model_call': False, 'local_transit_detours': local_transit_detours,
                       'failure': 'stop unexecuted suffix'},
         'records': {'interfaces': 'interfaces.json', 'context': 'context_manifest.json',
                     'events': 'events.jsonl', 'outcome': 'result.json',
@@ -480,8 +598,8 @@ def run(args):
         robot_options = {'max_steps': args.max_episode_steps}
         if getattr(args, 'completion_diagnostic', False):
             robot_options['completion_diagnostic'] = True
-        robot = LiberoRobot('pro', 'libero_10', args.task, args.seed, args.init_state,
-                            size=1024, **robot_options)
+        robot = LiberoRobot('pro', getattr(args, 'suite', 'libero_10'), args.task, args.seed, args.init_state,
+                            size=size, **robot_options)
         metadata = robot.metadata | {'gpu': gpu}
         (folder/'metadata.json').write_text(json.dumps(metadata, indent=2))
         video = imageio.get_writer(str(folder/'video.mp4'), fps=20, codec='libx264', quality=7)
@@ -495,6 +613,9 @@ def run(args):
             robot.step(q, -1.)
         hub = ProgramObservationHub(robot, MotionExecutor(robot, emit, settle_gripper=True), folder, emit)
         hub.ik_only = True
+        hub.motion_check_mode = motion_mode
+        hub.local_transit_detours = local_transit_detours
+        hub.measured_landing_heights = measured_landings
         hub.max_route_points = args.max_route_points
         history.attach(hub)
         snapshot(robot, folder/'initial_observation', metadata, folder.name)
@@ -523,15 +644,24 @@ def run(args):
             destination.write_bytes(source.read_bytes())
             hashes[str(relative)] = hashlib.sha256(source.read_bytes()).hexdigest()
         (folder/'source_sha256.json').write_text(json.dumps(hashes, indent=2))
-        (folder/'config.json').write_text(json.dumps({**vars(args), 'a': client_a.metadata}, default=str, indent=2))
+        (folder/'config.json').write_text(json.dumps({**vars(args), 'observation_size': size,
+            'a': client_a.metadata}, default=str, indent=2))
         from .stage_context import EPISODE_INSTRUCTIONS
-        system = EPISODE_INSTRUCTIONS+'\n'+(root/'prompts/task_single.md').read_text()
-        system += '\n本轮由用户明确选择IK-only对照：保留完整位姿IK、关节限位、路径IK和严格FK，关闭观测表面碰撞筛查及其绕行。点云仍用于定位和持物参考，不把无碰撞拒绝或运动收敛当成成功；以实际新图复核抓持、放置及关门。\n'
+        system = EPISODE_INSTRUCTIONS+'\n'+task_instructions(root, local_transit_detours=local_transit_detours)
+        if size != 1024:
+            system += f'\n本轮原生 RGB-D 为 {size}×{size}。按每张实际图像的像素坐标选点。\n'
+        if local_transit_detours:
+            system += ('\n本轮启用局部绕行。程序可根据实测几何为自由搬运加路点，或小幅平移有支撑的落点。'
+                '需要明确指定调整范围时使用 allow_local_detour 和 endpoint_slack。\n')
+        else:
+            system += '\n本轮采用 IK-only。程序执行完整位姿 IK，检查关节限位、路径 IK 和 FK，不按点云重叠拦截或改道。点云仍用于定位与持物参考。用实际观察复核抓持、放置和最终状态。\n'
         (folder/'system_prompt.md').write_text(system)
         _, pictures = hub.observe_scene()
         messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': pictures}]
         save_context_manifest(folder, messages, None, robot.steps)
         append_robot_physical_facts(hub, messages)
+        hub.adaptive_table_scan = getattr(args, 'adaptive_table_scan', False)
+        hub.program_supplements_only = getattr(args, 'program_supplements_only', True)
         hub.supplement_budgets = {'max_views': args.supplement_max_views,
             'max_views_per_need': args.supplement_max_views_per_need,
             'max_ik_candidates': args.supplement_max_ik_candidates}
@@ -580,9 +710,13 @@ def run(args):
                 report['background_cloud_error_type'] = type(exc).__name__
                 report.setdefault('error', 'Background point-cloud processing failed')
                 report['status'] = 'failed'
-        if request_recovery is not None:
-            report.update(operator_resumed_requests=request_recovery.resumes,
-                api_operator_pause_wall_s=request_recovery.pause_wall_s)
+        recoveries=([request_recovery]if request_recovery is not None else[])+list(getattr(hub,'model_request_recoveries',[]))
+        if recoveries:
+            unique={id(value):value for value in recoveries}.values()
+            report.update(operator_resumed_requests=sum(value.resumes for value in unique),
+                api_operator_pause_wall_s=sum(value.pause_wall_s for value in unique),
+                model_request_pause_sources=[{'run':str(value.run),'resumes':value.resumes,
+                    'operator_pause_wall_s':value.pause_wall_s}for value in unique])
         if robot is not None:
             report.update(actions=robot.steps, official_task_success=bool(robot.state()['official_success']))
             if getattr(args, 'completion_diagnostic', False):
@@ -605,7 +739,22 @@ def run(args):
             report.update(single_execution_report(hub))
         save_planning_history(folder, messages)
         (folder/'a_transcript.json').write_text(json.dumps(transcript_copy(messages), indent=2))
-        report['wall_s'] = time.perf_counter()-begin
+        ended=time.perf_counter()
+        report['wall_s'] = ended-begin
+        from .timing import interval_union_seconds,excluded_network_seconds
+        network_intervals=[pair for value in {id(value):value for value in recoveries}.values()
+            for pair in [*getattr(value,'pause_intervals',[]),*getattr(value,'failed_network_intervals',[])]]
+        clients={id(value.client):value.client for value in recoveries}
+        if client_a is not None:clients[id(client_a)]=client_a
+        productive=[pair for client in clients.values()for pair in getattr(client,'completed_request_intervals',[])]
+        if hub is not None:
+            productive.extend((lo,hi)for name,lo,hi in getattr(timings_for(hub),'intervals',[])
+                if name in ('controller_IK_and_physics','numerical_motion_compilation'))
+        report['network_excluded_wall_s']=excluded_network_seconds(network_intervals,productive,begin,ended)
+        report['network_overlap_with_productive_work_wall_s']=(interval_union_seconds(network_intervals,begin,ended)-
+            report['network_excluded_wall_s'])
+        report['effective_wall_s']=max(0.,report['wall_s']-report['network_excluded_wall_s'])
+        report['network_time_scope']='Raw wall preserved; effective wall excludes measured failed transport attempts and operator waits from all model roles, counting overlaps once. Overlapping successful API attempts, numerical compilation and physics remain counted.'
         if hub is not None:
             report['timing'] = timings_for(hub).report(report['wall_s'])
             (folder/'timing.json').write_text(json.dumps(report['timing'], indent=2))
@@ -623,6 +772,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--suite', default='libero_10',
+        help='LIBERO-Pro task suite, such as libero_10_swap.')
     parser.add_argument('--task', type=int, required=True)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--init-state', type=int, default=0)
@@ -644,10 +795,23 @@ def main():
     parser.add_argument('--supplement-max-views',type=int,default=4)
     parser.add_argument('--supplement-max-views-per-need',type=int,default=2)
     parser.add_argument('--supplement-max-ik-candidates',type=int,default=8)
+    parser.add_argument('--adaptive-table-scan', action='store_true',
+        help='Choose up to four baseline table views from measured RGB-D coverage.')
+    supplement_mode = parser.add_mutually_exclusive_group()
+    supplement_mode.add_argument('--program-supplements-only', action='store_true', default=True,
+        help='Choose automatic supplemental views from the bound requirements (default).')
+    supplement_mode.add_argument('--agent-observation-sketches', dest='program_supplements_only', action='store_false',
+        help='Explicit experiment: allow the Agent an observation-only sketch after automatic supplements.')
     parser.add_argument('--max-route-points',type=int,default=6,
         help='Maximum waypoints per move in a submitted sketch.')
     parser.add_argument('--ik-only',action='store_true',default=True,
         help='Pure IK execution; observed geometry remains available without collision refusal or detours.')
+    parser.add_argument('--local-transit-detours', action='store_true',
+        help='Check recognized free approaches and explicitly authorized transit or placement routes.')
+    parser.add_argument('--measured-landing-heights', action='store_true',
+        help='In detour mode, allow a common upward correction to a measured offset landing, including beyond nonzero waypoint slack.')
+    parser.add_argument('--observation-size', type=int, choices=[256, 512, 1024], default=DEFAULT_OBSERVATION_SIZE,
+        help='Native camera width and height for this trial (default %(default)s).')
     parser.add_argument('--image-jpeg-quality', type=int, choices=range(1,101), metavar='1..100',
         help='Explicitly authorized API transmission encoding only; original native history/RGB-D remain intact')
     parser.add_argument('--reference-exact-images', action='store_true',

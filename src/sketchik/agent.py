@@ -18,6 +18,11 @@ from PIL import Image
 
 from .tools import ToolHub
 from .request_cancellation import RequestCancelled
+from .responses_transport import responses_payload, responses_reply
+
+
+SETTINGS_KEYS = ('SKETCHIK_API_KEY', 'SKETCHIK_BASE_URL', 'SKETCHIK_MODEL',
+                 'SKETCHIK_REASONING', 'SKETCHIK_API_FORMAT')
 
 
 class ProviderError(RuntimeError):
@@ -75,13 +80,13 @@ def load_settings(path=None):
             if line.startswith("export "):
                 line = line[7:]
             key, sep, value = line.partition("=")
-            if not sep or key not in {"SKETCHIK_API_KEY", "SKETCHIK_BASE_URL", "SKETCHIK_MODEL", "SKETCHIK_REASONING"}:
-                raise ValueError("Agent config accepts only literal SKETCHIK_API_KEY/BASE_URL/MODEL/REASONING assignments")
+            if not sep or key not in SETTINGS_KEYS:
+                raise ValueError("Agent config accepts only literal SKETCHIK settings")
             value = value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             values[key] = value
-    for key in ("SKETCHIK_API_KEY", "SKETCHIK_BASE_URL", "SKETCHIK_MODEL", "SKETCHIK_REASONING"):
+    for key in SETTINGS_KEYS:
         if key in os.environ:
             values[key] = os.environ[key]
     return values
@@ -91,7 +96,7 @@ class ChatClient:
     def __init__(self, base_url, model, api_key, reasoning=None, timeout=90, *, use_env_proxy=True,
                  image_jpeg_quality=None, transport_dir=None, reference_exact_images=False,
                  image_window=None, max_tokens=None, stage_context=None, stream=False,
-                 budget_field='max_tokens'):
+                 budget_field='max_tokens', api_format='chat_completions'):
         parsed = urlparse(base_url or "")
         if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password or parsed.query:
             raise ValueError("Expected API base URL without embedded credentials or query")
@@ -103,7 +108,12 @@ class ChatClient:
             raise ValueError("API max_tokens must be a positive integer or None for provider default")
         if type(stream) is not bool or budget_field not in ('max_tokens','max_completion_tokens'):
             raise ValueError('Invalid API stream mode or output budget field')
-        self.url = base_url.rstrip("/") + "/chat/completions"
+        if api_format not in ('chat_completions', 'responses'):
+            raise ValueError('Unknown Agent API format')
+        if api_format == 'responses' and stream:
+            raise ValueError('Responses transport currently requires non-streaming mode')
+        self.api_format = api_format
+        self.url = base_url.rstrip("/") + ('/responses' if api_format == 'responses' else '/chat/completions')
         # Local gateways/tests must not be sent through a workstation HTTP proxy.
         direct = not use_env_proxy or parsed.hostname in ("localhost", "127.0.0.1", "::1")
         self._direct = direct
@@ -118,6 +128,7 @@ class ChatClient:
         self.request_pause_handler = None
         self.request_cancellation = None
         self.attempt_observer = None
+        self.completed_request_intervals = []
         self.operator_resumed_requests = 0
         self._stream_metrics = {}
         self.reference_exact_images = reference_exact_images
@@ -129,10 +140,10 @@ class ChatClient:
         self.image_window = image_window
         self.stage_context = stage_context
         self._last_working_context = {'mode': 'full_history'}
-        self.metadata = {"kind": "chat_completions", "base_url": base_url, "model": model,
+        self.metadata = {"kind": api_format, "base_url": base_url, "model": model,
                          "reasoning_effort": reasoning, "automatic_retries": 0, "timeout_s": timeout,
                          "requested_max_tokens": max_tokens,
-                         "stream":stream,"budget_field":budget_field,
+                         "stream":stream,"budget_field":'max_output_tokens' if api_format == 'responses' else budget_field,
                          "tool_transport": 'native_tools',
                          "stage_context": stage_context.limits if stage_context is not None else None,
                          "proxy_mode": "direct" if direct else "environment",
@@ -310,11 +321,13 @@ class ChatClient:
                 self._stream_trace_path = None
                 with self.attempt_observer(self) if self.attempt_observer is not None else nullcontext():
                     try:
+                        attempt_started=time.perf_counter()
                         if self.request_cancellation is not None:
                             self.request_cancellation.check()
                         result = self._complete_once(messages, tools)
                         if self.request_cancellation is not None:
                             self.request_cancellation.check()
+                        self.completed_request_intervals.append((attempt_started,time.perf_counter()))
                         return result
                     except RequestCancelled:
                         token = self.request_cancellation
@@ -354,10 +367,16 @@ class ChatClient:
             payload[self.budget_field] = self.max_tokens
         if self.stream:
             payload.update(stream=True,stream_options={'include_usage':True})
+        if self.api_format == 'responses':
+            try:
+                payload = responses_payload(wire, tools, self.model, self.reasoning, self.max_tokens)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ProviderError(f'Invalid Responses input: {exc}') from None
         body = json.dumps(payload, allow_nan=False).encode()
         original_image_count = sum(part.get("type") == "image_url" for message in messages
             if isinstance(message.get("content"), list) for part in message["content"])
-        self.last_request_metadata = {"body_bytes": len(body), "body_sha256": hashlib.sha256(body).hexdigest(),
+        self.last_request_metadata = {"request_started_perf": started, "request_started_at_unix": time.time(),
+            "body_bytes": len(body), "body_sha256": hashlib.sha256(body).hexdigest(),
             "image_count": sum(part.get("type") == "image_url" for message in wire
                 if isinstance(message.get("content"), list) for part in message["content"]),
             "original_image_count": original_image_count,
@@ -365,7 +384,7 @@ class ChatClient:
             "working_context": self._last_working_context,
             "reasoning_history_chars": sum(len(m.get('reasoning_content') or '') for m in wire),
             "requested_max_tokens": self.max_tokens,
-            "stream":self.stream,"budget_field":self.budget_field,
+            "stream":self.stream,"budget_field":self.metadata['budget_field'],
             "image_encoding_and_serialization_s": time.perf_counter()-started,
             "image_transport": self.metadata["image_transport"]}
         if self.transport_dir is not None:
@@ -373,7 +392,7 @@ class ChatClient:
             with (self.transport_dir / "requests.jsonl").open("a") as stream:
                 stream.write(json.dumps({**self.last_request_metadata,
                     "messages": transcript_copy(wire),"tools":tools,
-                    "request_options":{k:v for k,v in payload.items() if k not in ('messages','tools')}}, allow_nan=False) + "\n")
+                    "request_options":{k:v for k,v in payload.items() if k not in ('messages','input','tools')}}, allow_nan=False) + "\n")
         request = urllib.request.Request(self.url, data=body, method="POST", headers={
             "Content-Type": "application/json", "Authorization": "Bearer " + self.api_key})
         # Provider bodies may echo auth/inputs; retain only whitelisted categories.
@@ -416,9 +435,21 @@ class ChatClient:
             detail = f"{type(exc).__name__}; reason_type={type(reason).__name__}"
             if isinstance(reason, OSError) and isinstance(reason.errno, int):
                 detail += f"; errno={reason.errno}"
-            raise ProviderError(f"Provider transport/JSON failure ({detail}); no automatic retry") from None
+            self.last_response_metadata = {'transport_failure': not isinstance(exc, json.JSONDecodeError),
+                'error_type': type(exc).__name__, 'request_started_perf': started,
+                'failed_at_perf': time.perf_counter(), 'request_body_sha256': self.last_request_metadata['body_sha256']}
+            if self.transport_dir is not None:
+                with (self.transport_dir/'responses.jsonl').open('a') as archive:
+                    archive.write(json.dumps(self.last_response_metadata,allow_nan=False)+'\n')
+            raise ProviderError(f"Provider transport/JSON failure ({detail}); no automatic retry",
+                response_metadata=self.last_response_metadata) from None
         if self.request_cancellation is not None:
             self.request_cancellation.check()
+        if self.api_format == 'responses':
+            try:
+                reply = responses_reply(reply)
+            except ValueError as exc:
+                raise ProviderError(str(exc)) from None
         choices = reply.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ProviderError("Provider returned no choices")
@@ -437,7 +468,10 @@ class ChatClient:
         message = choice.get("message")
         if not isinstance(message, dict) or message.get("role") != "assistant":
             raise ProviderError("Invalid assistant message")
-        return {"message": message, "usage": reply.get("usage"), "finish_reason": choice.get("finish_reason")}
+        result = {"message": message, "usage": reply.get("usage"), "finish_reason": choice.get("finish_reason")}
+        if self.api_format == 'responses':
+            result['native_tools_only'] = True
+        return result
 
 
 def transcript_copy(messages):

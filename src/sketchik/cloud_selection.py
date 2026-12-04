@@ -50,6 +50,31 @@ def _draw_metric_legend(image, mapping, right, down, forward, scale):
         'annotation_pixels_selectable':False}
 
 
+def _point_index_map(x, y, depth, size, radius):
+    from scipy.ndimage import minimum_filter
+
+    valid = ((x >= -radius) & (x < size + radius)
+        & (y >= 45 - radius) & (y < size - 25 + radius) & ~np.isnan(depth))
+    source = np.flatnonzero(valid).astype(np.int32)
+    # Ranking by (depth, point index) makes both the nearest-centre
+    # reduction and the square footprint minimum preserve the same winner.
+    ranked_source = source[np.lexsort((source, depth[source]))]
+    padded_size = size + 2 * radius
+    pixels = (y[ranked_source] + radius) * padded_size + x[ranked_source] + radius
+    empty = len(source)
+    centre = np.full(padded_size * padded_size, empty, dtype=np.int32)
+    np.minimum.at(centre, pixels, np.arange(empty, dtype=np.int32))
+    footprint = minimum_filter(centre.reshape(padded_size, padded_size),
+        size=2 * radius + 1, mode='constant', cval=empty)
+    winners = footprint[radius:radius + size, radius:radius + size]
+    mapped = winners < empty
+    index_map = np.full((size, size), -1, dtype=np.int32)
+    index_map[mapped] = ranked_source[winners[mapped]]
+    index_map[:45] = -1
+    index_map[size - 25:] = -1
+    return index_map
+
+
 def rasterize(points, rgb, mode='height', eye=(0, 0, 1), size=1024, viewport_points=None,
               footprint_pixels=3):
     """Orthographic z-buffer: each painted pixel indexes one actual input point."""
@@ -74,36 +99,7 @@ def rasterize(points, rgb, mode='height', eye=(0, 0, 1), size=1024, viewport_poi
     scale = (size-120) / max(x1-x0,y1-y0,1e-6)
     x = np.rint((horizontal-(x0+x1)/2)*scale+size/2).astype(int)
     y = np.rint((vertical-(y0+y1)/2)*scale+size/2+20).astype(int)
-    # First retain the nearest point at each projected centre, then compare
-    # the shifted centre maps. A farther point at the same centre has
-    # exactly the same footprint and can never win any output pixel. This is
-    # the same z-buffer without sorting copies of a large point table.
-    valid=(x>=-radius)&(x<size+radius)&(y>=45-radius)&(y<size-25+radius)
-    source=np.flatnonzero(valid).astype(np.int32)
-    padded_size=size+2*radius
-    pixel=(y[source]+radius)*padded_size+x[source]+radius
-    order=np.lexsort((source,depth[source],pixel))
-    centre=np.full(padded_size*padded_size,-1,np.int32)
-    if len(order):
-        ordered=pixel[order]
-        first=np.r_[True,ordered[1:]!=ordered[:-1]]
-        chosen=order[first]
-        centre[pixel[chosen]]=source[chosen]
-    centre=centre.reshape(padded_size,padded_size)
-    index_map=np.full((size,size),-1,np.int32)
-    best_depth=np.full((size,size),np.inf)
-    for dx in range(-radius,radius+1):
-        for dy in range(-radius,radius+1):
-            candidate=centre[radius-dy:radius-dy+size,radius-dx:radius-dx+size]
-            visible=candidate>=0
-            candidate_depth=np.full((size,size),np.inf)
-            candidate_depth[visible]=depth[candidate[visible]]
-            chosen=visible & ((candidate_depth<best_depth) |
-                ((candidate_depth==best_depth)&((index_map<0)|(candidate<index_map))))
-            index_map[chosen]=candidate[chosen]
-            best_depth[chosen]=candidate_depth[chosen]
-    index_map[:45]=-1
-    index_map[size-25:]=-1
+    index_map = _point_index_map(x, y, depth, size, radius)
     picture=np.full((size,size,3),225,np.uint8)
     mapped=index_map>=0
     if mode=='rgb':
@@ -161,9 +157,68 @@ def annotate_groups(image, mapping, group_ids):
     return labels
 
 
+def annotate_reference_points(image, mapping, points, group_ids, *, grid, preferred_ids=None):
+    """Pick distinct visible point IDs from a grid over the observed silhouette."""
+    height, width = mapping.shape
+    stride = max(1, width // 256)
+    coarse = mapping[45:height-25:stride, ::stride]
+    y, x = np.nonzero((coarse >= 0) & (group_ids[coarse] > 0))
+    if not len(x):
+        return []
+    x, y = x * stride, 45 + y * stride
+    pixel = np.column_stack((x, y))
+    ids = mapping[y, x]
+    low = pixel.min(axis=0)
+    span = pixel.max(axis=0) - low + 1
+    cells = (pixel - low) * grid // span
+    cell_index = cells[:, 1] * grid + cells[:, 0]
+    offsets = (pixel - low) * grid / span - cells - .5
+    score = np.square(offsets).sum(axis=1)
+    if preferred_ids is not None:
+        score += ~preferred_ids[ids]
+
+    # Place dots before rendering text so adjacent cells cannot choose the
+    # same raster splat, or place a large cluster of overlapping numbers.
+    chosen = []
+    for cell in np.unique(cell_index):
+        candidates = np.flatnonzero(cell_index == cell)
+        if chosen:
+            gap = np.abs(pixel[candidates, None] - pixel[chosen]).max(axis=-1)
+            apart = (gap >= 20).all(axis=1) & ~np.isin(ids[candidates], ids[chosen])
+            candidates = candidates[apart]
+        if len(candidates):
+            chosen.append(candidates[np.argmin(score[candidates])])
+
+    from PIL import ImageFont
+    font = ImageFont.load_default(size=9)
+    mask = Image.new('1', image.size)
+    dark = ImageDraw.Draw(mask)
+    draw = ImageDraw.Draw(image)
+    labels = []
+    for index in chosen:
+        px, py = (int(value) for value in pixel[index])
+        label = str(len(labels)+1)
+        ring = (px-2, py-2, px+2, py+2)
+        left = px+4 if px+17 < width else px-17
+        position = (left, max(51, min(py, height-31)))
+        dark.ellipse(ring, outline=1)
+        dark.text(position, label, anchor='lm', font=font, fill=1, stroke_width=1)
+        draw.ellipse(ring, outline=(255, 93, 183))
+        draw.text(position, label, anchor='lm', font=font, fill='white', stroke_width=1,
+                  stroke_fill=(63, 18, 45))
+        point_id = ids[index]
+        labels.append({'label': label, 'pixel_xy': [px, py], 'group_id': int(group_ids[point_id]),
+                       'observed_world_xyz_m': points[point_id].tolist()})
+    for index in chosen:
+        px, py = (int(value) for value in pixel[index])
+        dark.point((px, py), fill=0)
+    mapping[np.asarray(mask)] = -1
+    return labels
+
+
 def write_views(cloud_file, sources, folder, prefix, eye, *, role, selectable=True,
                 group_ids=None, directions=None, footprint_pixels=9, viewport_points=None,
-                viewports=None):
+                viewports=None, size=1024, point_grid=None):
     """Selected projections share an unchanged point table and exact local maps."""
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     cloud_file=Path(cloud_file).resolve()
@@ -186,12 +241,16 @@ def write_views(cloud_file, sources, folder, prefix, eye, *, role, selectable=Tr
     for name,direction in directions:
         view_id=prefix+'_'+name
         viewport = viewport_points if viewports is None else viewports.get(name, viewport_points)
-        picture,mapping,meta=rasterize(points,rgb,'rgb',tuple(direction),
-            footprint_pixels=footprint_pixels, viewport_points=viewport)
+        picture,mapping,meta=rasterize(points,rgb,'rgb',tuple(direction),size=size,
+            footprint_pixels=min(footprint_pixels, 2*(size//256)+1),
+            viewport_points=viewport)
         if group_ids is not None:
             meta['component_label_bounds_xyxy']=annotate_groups(picture,mapping,group_ids)
             meta['point_group_ids_file']=str(group_file)
             meta['group_ids']=[int(value) for value in np.unique(group_ids)]
+            if selectable and point_grid and name == point_grid[0]:
+                meta['reference_points'] = annotate_reference_points(
+                    picture, mapping, points, group_ids, grid=point_grid[1])
         # Labels occupy only the unmapped header, never an indexed cloud pixel.
         ImageDraw.Draw(picture).text((18,30),view_id+' / '+role,fill='black')
         image_file=(folder/(view_id+'.png')).resolve();picture.save(image_file)
@@ -200,10 +259,149 @@ def write_views(cloud_file, sources, folder, prefix, eye, *, role, selectable=Tr
         view={'view_id':view_id,'image_file':str(image_file),
             'index_map_file':str(map_file),'cloud_file':str(cloud_file),
             'sources':sources,'role':role,'selectable':bool(selectable),
-            'width':1024,'height':1024,'point_count':len(points),**meta}
+            'width':size,'height':size,'point_count':len(points),**meta}
         views.append(view)
     (folder/(prefix+'_views.json')).write_text(json.dumps(views,indent=2))
     return views
+
+
+def _annotate_wrist_axes(image, mapping, frame):
+    from .image_axes import annotate_world_axes
+
+    compass, metadata = annotate_world_axes(
+        np.asarray(image), frame['world_from_camera'], compact=True)
+    left, top, right, bottom = metadata['panel_bounds_xyxy']
+    width, height = right - left, bottom - top
+    positions = [(x, y) for y in (49, image.height - 30 - height)
+                 for x in (8, image.width - 8 - width)]
+    x, y = min(positions, key=lambda corner: np.count_nonzero(
+        mapping[corner[1]:corner[1] + height, corner[0]:corner[0] + width] >= 0))
+    image.paste(Image.fromarray(compass[top:bottom, left:right]), (x, y))
+    mapping[y:y + height, x:x + width] = -1
+
+
+def _annotate_wrist_entry(image, mapping, frame, opening, crop_centre, scale):
+    # Project the capture-time direction through the same perspective and crop
+    # as the source points. Paint through a mask so ink never selects a point.
+    origin = np.asarray(opening['origin_world_m'])
+    direction = np.asarray(opening['inward_world'])
+    transform = np.asarray(frame['world_from_camera'])
+    world = np.stack((origin, origin + .055 * direction))
+    camera = (world - transform[:3, 3]) @ transform[:3, :3]
+    if (camera[:, 2] <= 0).any():
+        return
+    projected = camera @ np.asarray(frame['K']).T
+    start, end = ((projected[:, :2] / projected[:, 2:] - crop_centre) * scale
+                  + [image.width / 2, image.height / 2 + 12])
+    if not (12 <= start[0] < image.width - 12 and 54 <= start[1] < image.height - 45):
+        return
+    delta = end - start
+    length = np.linalg.norm(delta)
+    mask = Image.new('L', image.size)
+    draw = ImageDraw.Draw(mask)
+    x, y = start
+    if length < 6:
+        draw.ellipse((x - 5, y - 5, x + 5, y + 5), outline=255, width=2)
+        if direction @ transform[:3, 2] > 0:
+            draw.line((x - 3, y - 3, x + 3, y + 3), fill=255, width=2)
+            draw.line((x - 3, y + 3, x + 3, y - 3), fill=255, width=2)
+        else:
+            draw.ellipse((x - 2, y - 2, x + 2, y + 2), fill=255)
+    else:
+        axis = delta / length
+        sideways = np.array([-axis[1], axis[0]])
+        end = start + axis * min(length, image.width * .12)
+        base = end - axis * min(9, length * .6)
+        draw.line([tuple(start), tuple(end)], fill=255, width=3)
+        draw.polygon([tuple(end), tuple(base + 4 * sideways),
+                      tuple(base - 4 * sideways)], fill=255)
+    label_x = np.clip(x + 9, 8, image.width - 87)
+    draw.text((label_x, max(46, y - 23)), 'INTO OPENING', fill=255)
+    image.paste((255, 226, 65), mask=mask)
+    mapping[np.asarray(mask) != 0] = -1
+
+
+def write_wrist_view(source_view, frame, observation_id, folder, *, mark_points=False,
+                     placement_patch=None, opening_direction=None):
+    """Crop and reframe original samples in the recorded wrist perspective."""
+    matches = [i for i, source in enumerate(source_view['sources'])
+        if source['observation_id'] == observation_id and source['camera'] == frame['camera']
+        and source['source_step'] == frame['step']]
+    if not matches:
+        return None
+    with np.load(source_view['cloud_file']) as cloud:
+        indices = np.flatnonzero(np.isin(cloud['source_index'], matches))
+        pixels = cloud['pixel_xy'][indices].astype(int)
+        colours = cloud['rgb'][indices]
+        points = cloud['world_xyz_m'] if mark_points else None
+    if len(pixels) < 32:
+        return None
+
+    viewport = pixels
+    groups = None
+    if source_view.get('point_group_ids_file'):
+        with np.load(source_view['point_group_ids_file']) as data:
+            groups = data['point_group_ids']
+        foreground = groups[indices] > 0
+        if foreground.sum() >= 32:
+            viewport = pixels[foreground]
+    span = np.ptp(viewport, axis=0)
+    margin = max(12., .03 * span.max())
+    low, high = viewport.min(axis=0) - margin, viewport.max(axis=0) + margin
+    in_crop = ((pixels >= low) & (pixels <= high)).all(axis=1)
+    indices, pixels, colours = indices[in_crop], pixels[in_crop], colours[in_crop]
+    depth = frame['depth_m'][pixels[:, 1], pixels[:, 0]]
+    size = source_view.get('width', 1024)
+    if size not in (256, 512, 1024):
+        size = 1024
+    scale = (size - (100 if size == 256 else 140)) / max(high - low)
+    crop_centre = (low + high) / 2
+    x, y = np.rint((pixels - crop_centre) * scale + [size / 2, size / 2 + 12]).astype(int).T
+    radius = int(np.clip(np.ceil(scale), 1, 2) if size == 256 else np.clip(np.ceil(scale), 2, 4))
+    mapping = _point_index_map(x, y, depth, size, radius)
+    mapped = mapping >= 0
+    picture = np.full((size, size, 3), 225, np.uint8)
+    picture[mapped] = colours[mapping[mapped]]
+    mapping[mapped] = indices[mapping[mapped]]
+
+    view_id = source_view['view_id'] + '_interior_wrist'
+    image = Image.fromarray(picture)
+    if opening_direction:
+        _annotate_wrist_entry(image, mapping, frame, opening_direction, crop_centre, scale)
+    _annotate_wrist_axes(image, mapping, frame)
+    labels = annotate_groups(image, mapping, groups) if groups is not None else []
+    reference_points = []
+    if points is not None and groups is not None and source_view['selectable']:
+        preferred = None
+        if placement_patch is not None:
+            x0, y0, x1, y1 = placement_patch['bounds_xyxy']
+            preferred = np.zeros(len(points), dtype=bool)
+            preferred[indices] = ((pixels[:, 0] >= x0) & (pixels[:, 0] < x1)
+                & (pixels[:, 1] >= y0) & (pixels[:, 1] < y1)
+                & (np.abs(points[indices, 2] - placement_patch['world_height_m']) <= .006))
+        reference_points = annotate_reference_points(image, mapping, points, groups,
+                                                     grid=5, preferred_ids=preferred)
+    draw = ImageDraw.Draw(image)
+    draw.text((18, 12), 'OBSERVED point cloud / supplemental wrist perspective', fill='black')
+    draw.text((18, 30), f'{view_id} / {observation_id}', fill='black')
+    draw.text((18, size - 20), 'Grey = unknown. Observed points only. Confirm the opening and support in this view.', fill='black')
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    image_file = (folder / (view_id + '.png')).resolve()
+    map_file = image_file.with_suffix('.npz')
+    image.save(image_file)
+    np.savez_compressed(map_file, point_index=mapping)
+    view = {key: source_view[key] for key in ('cloud_file', 'sources', 'selectable',
+        'point_count', 'point_group_ids_file', 'group_ids') if key in source_view}
+    return {**view, 'view_id': view_id, 'image_file': str(image_file),
+        'index_map_file': str(map_file), 'role': 'supplemental wrist surfaces',
+        'projection_role': 'interior_wrist', 'projection': 'recorded_wrist_perspective',
+        'world_from_camera': np.asarray(frame['world_from_camera']).tolist(),
+        'source_step': frame['step'], 'observation_id': observation_id,
+        'width': size, 'height': size, 'mode': 'rgb',
+        'point_footprint_pixels': 2 * radius + 1, 'component_label_bounds_xyxy': labels,
+        'reference_points': reference_points,
+        'opening_direction': opening_direction}
 
 
 def public_view(view):
@@ -215,9 +413,15 @@ def public_view(view):
     for key in ('height_range_world_z_m','same_pixel_map_as','coordinate_estimate',
             'view_kind','snapshot_id','source_step','selection_scope','carry_reference_eligible',
             'slot_target_hint','display_bounds_world_m','coverage','framing_changed',
-            'measurement_kind','historical_points_fused','projection_role'):
+            'measurement_kind','historical_points_fused','projection_role','observation_id'):
         if key in view:keys.append(key)
     result={key:view[key] for key in keys}
+    if view.get('opening_direction'):
+        result['opening_direction'] = view['opening_direction']
+    if view.get('reference_points'):
+        result['reference_points'] = view['reference_points']
+        result['reference_point_scope'] = ('Numbers index measured surface samples in this bitmap. '
+            'Coordinates are at capture. Verify the support in the image and check owner motion.')
     result['source_observations']=[{key:source[key] for key in ('observation_id','source_step','camera') if key in source}
         for source in view.get('sources',[])]
     result['group_scope']='Frozen point table of this view only; G numbers are not persistent object identities across repackaging or source steps.'
@@ -251,11 +455,10 @@ def height_auxiliary(view, folder):
         else 'Grey = unknown. Height is observed world Z, not semantic surface identity.')
     draw.text((18,picture.height-20),footer,fill='black')
     image_file=(folder/(identity+'.png')).resolve()
-    map_file=(folder/(identity+'.npz')).resolve()
-    picture.save(image_file);np.savez_compressed(map_file,point_index=mapping)
+    picture.save(image_file)
     result={**view,'mode':'height','height_range_world_z_m':[low,high],
         'same_pixel_map_as':view['view_id'],'view_id':identity,
-        'image_file':str(image_file),'index_map_file':str(map_file)}
+        'image_file':str(image_file)}
     (folder/(identity+'.json')).write_text(json.dumps(result,indent=2))
     return result
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 import time
 from copy import deepcopy
@@ -22,27 +23,55 @@ POSE = obj({'position': V3, 'quaternion_xyzw': Q4}, ['position', 'quaternion_xyz
 def previous_stage_outcome(receipt):
     """Public failed goals and actual stop states, without old images or CoT."""
     if not receipt:return None
-    def motion(result, goal=None):
+    def motion(result, goal=None, original_goal=None):
         result=result or {}; state=result.get('state') or {}
-        if not goal or not all(key in goal for key in ('position', 'quaternion_xyzw')):
-            goal = result.get('continuation_goal') or goal or {}
-        recorded_goal = {k:goal[k] for k in ('position','quaternion_xyzw') if k in goal}
-        final_q = (result.get('continuation_goal') or {}).get('joint_target')
+        pose_keys = ('position', 'quaternion_xyzw')
+        sent = result.get('continuation_goal') or {}
+        candidates = (sent, goal or {}, original_goal or {})
+        for candidate in candidates:
+            if all(key in candidate for key in pose_keys):
+                goal = candidate
+                break
+        else:
+            # Some archived receipts recorded only part of the commanded pose.
+            goal = next((pose for pose in candidates if any(key in pose for key in pose_keys)), {})
+        recorded_goal = {k:deepcopy(goal[k]) for k in pose_keys if k in goal}
+        earlier = {k:deepcopy(original_goal[k]) for k in pose_keys if k in (original_goal or {})}
+        changed = len(earlier) == len(pose_keys) and len(recorded_goal) == len(pose_keys) and earlier != recorded_goal
+        final_q = sent.get('joint_target')
         if final_q is None:
             final_q = (result.get('tracking') or {}).get('goal_joint_positions_rad')
         if final_q is not None:
             recorded_goal['joint_target'] = deepcopy(final_q)
+        push = result.get('linear_push') or {}
         return {'goal':recorded_goal,
+            **({'goal_before_recovery': earlier} if changed else {}),
             **{k:deepcopy(result[k]) for k in ('converged','position_error_m','rotation_error_deg',
-                'physical_cause','tracking','compiled_motion_id') if k in result},
+                'physical_cause','tracking','compiled_motion_id','observed_trajectory_overlap',
+                'placement_release_diagnostic','placement_region','verified_landing_at_stop') if k in result},
+            **({'linear_push': {'status': push['status'], 'target_id': push['target_id'],
+                'last_checkpoint': deepcopy((push.get('checkpoints') or [None])[-1]),
+                **{key: deepcopy(push[key]) for key in ('progress_check', 'departure') if key in push}}}
+               if push else {}),
             'actual_stop':{k:deepcopy(state[k]) for k in ('step','q','position','quaternion_xyzw') if k in state}}
     motions=[];rejections=[]
     for step in receipt.get('steps',[]):
-        if step.get('primitive') in POSE_ACTIONS:
-            motions.append(motion(step.get('result'),step.get('parameters')))
         failure=step.get('recovery_failure') or {}
+        failed_goal = failure.get('original_absolute_goal') or failure.get('compiled_pose')
+        if step.get('primitive') in POSE_ACTIONS:
+            item = motion(step.get('result'), step.get('parameters'), failed_goal)
+            if step.get('semantic_effect_acceptance'):
+                item['semantic_effect_acceptance']=deepcopy(step['semantic_effect_acceptance'])
+            if failure.get('stationary_surface_evidence'):
+                item['grasp_followthrough'] = deepcopy(failure['stationary_surface_evidence'])
+            motions.append(item)
         if failure.get('actual_motion'):
-            item=motion(failure['actual_motion'],failure.get('compiled_pose'))
+            actual = failure['actual_motion']
+            same_dispatch = actual.get('compiled_motion_id') and actual['compiled_motion_id'] == (
+                step.get('result') or {}).get('compiled_motion_id')
+            item=motion(actual, step.get('parameters') if same_dispatch else None, failed_goal)
+            if same_dispatch and step.get('semantic_effect_acceptance'):
+                item['semantic_effect_acceptance']=deepcopy(step['semantic_effect_acceptance'])
             if item not in motions:motions.append(item)
     for event in [*receipt.get('recovery',[]),
             *(event for step in receipt.get('steps',[]) for event in step.get('recovery',[]))]:
@@ -50,6 +79,10 @@ def previous_stage_outcome(receipt):
         if failure.get('compiled_pose'):
             item={'source_step':event.get('source_step'),'target_pose':failure['compiled_pose'],
                 'failure_stage':failure.get('failure_stage'),'executed':False}
+            if failure.get('ik_path_failure'):
+                item['ik_path_failure'] = deepcopy(failure['ik_path_failure'])
+            if failure.get('observed_route_rejection'):
+                item['observed_route_rejection'] = deepcopy(failure['observed_route_rejection'])
             if item not in rejections:rejections.append(item)
     # Older receipts kept this public compiler audit only in the final error
     # string. Recover that exact numerical evidence, never a model diagnosis.
@@ -63,16 +96,51 @@ def previous_stage_outcome(receipt):
             item={'source_step':audit.get('execution_source_step',audit.get('source_step',receipt.get('source_step'))),
                 'target_pose':audit['compiled_pose'],'failure_stage':legacy['failure_stage'],
                 'executed':False,'audit_source':'recorded_binding_failure'}
+            if legacy.get('ik_path_failure'):
+                item['ik_path_failure'] = deepcopy(legacy['ik_path_failure'])
             if not any(v['target_pose']==item['target_pose'] and v['source_step']==item['source_step']
                        for v in rejections):rejections.append(item)
     return {'stage_id':receipt.get('stage_id'),'plan_source_step':receipt.get('plan_source_step'),
         'source_step':receipt.get('source_step'),'commands_completed':receipt.get('commands_completed'),
         'remaining_suffix_executed':receipt.get('remaining_suffix_executed'),
-        'failure':receipt.get('failure'),'binding_failure':receipt.get('binding_failure'),
+        'failure':receipt.get('failure'),'binding_failure':working_binding_failure(receipt),
         'motions':motions,'compile_rejections':rejections,
         'recovery_budget_scope':'historical_stage_only',
         'scope':'Recorded robot commands/results from the preceding stage; causes and holding are not certified. '
             'Do not repeat a stalled goal as a fresh route. Historical recovery usage does not consume the current request allowance.'}
+
+
+def working_binding_failure(receipt):
+    """Use the recorded obstruction in working messages, retaining the raw receipt on disk."""
+    for entry in reversed(receipt.get('recovery', [])):
+        failure = entry.get('failure') or {}
+        if failure.get('observed_route_rejection'):
+            return {key: deepcopy(failure[key]) for key in (
+                'failure_stage', 'error', 'executed', 'compiled_pose', 'observed_route_rejection') if key in failure}
+    return receipt.get('binding_failure')
+
+
+def observed_route_rejection(route, observation_id, motion):
+    """Report where the recorded sampled check stopped, including at command zero."""
+    command_index = route['command_index']
+    if command_index == 0:
+        location = 'start'
+    elif motion is not None and command_index == len(motion['trajectory']):
+        location = 'goal'
+    else:
+        location = 'intermediate'
+    fields = ('robot_geom_name', 'example_world_xyz_m', 'observed_points_in_expanded_robot',
+              'separation_direction_world', 'carried_observed_surface_near_obstacle',
+              'carried_convex_proxy_contains_obstacle', 'observed_points_inside_carried_proxy',
+              'near_point_witnesses', 'independent_obstacle_points')
+    overlap = route['evidence']
+    scope = ('Modeled overlap at the actual step-start configuration. This check stopped before the target.'
+             if location == 'start' else 'Observed points at a predicted joint configuration. Motion was not dispatched.')
+    return {'observation_id': observation_id, 'compiled_motion_id': motion['artifact_id'] if motion else None,
+        'command_index': command_index, 'location': location, 'fixed_endpoint': route['fixed_endpoint'],
+        'eef_world_m': route['eef_world_m'], **{key: overlap[key] for key in fields if key in overlap},
+        **({'endpoint_joint_target_rad': motion['planned']['joint_target_final']} if location == 'goal' else {}),
+        'scope': scope}
 
 
 @timed('hand_geometry_views')
@@ -367,7 +435,17 @@ class NumericalCompiler:
                     maximum=json.loads(facts.read_text()).get('max_observed_open_jaw',{}).get('current_inner_jaw_gap_m')
                     if maximum is not None:packet['robot_gripper_geometry']['max_observed_inner_jaw_gap_m']=maximum
             reference=getattr(self.hub,'carried_surface_reference',None)
-            if step['primitive'] in POSE_ACTIONS and (state['gripper_command'] == -1. or getattr(self.hub,'carried_target_id',None) or reference is not None):
+            carried_id = getattr(self.hub, 'carried_target_id', None)
+            episode = getattr(getattr(self.hub, 'episode_state', None), 'data', {})
+            last_gripper = episode.get('last_gripper_event') or {}
+            configuration_close = (state['gripper_command'] == 1. and carried_id is None and reference is None
+                and last_gripper.get('command') == 'close' and 'object_id' in last_gripper
+                and last_gripper['object_id'] is None and isinstance(last_gripper.get('grasp_epoch'), int)
+                and last_gripper['grasp_epoch'] == episode.get('grasp_epoch')
+                and isinstance(last_gripper.get('source_step'), int) and last_gripper['source_step'] <= state['step']
+                and not episode.get('contact_warning'))
+            if step['primitive'] in POSE_ACTIONS and (
+                    state['gripper_command'] == -1. or carried_id or reference is not None or configuration_close):
                 from .observed_clearance import ObservedClearance
                 clearance = ObservedClearance(ik, margin_m=.004)
                 for source_frame in self.hub.observations[description['observation_id']].values():
@@ -376,8 +454,9 @@ class NumericalCompiler:
                 (folder/'observed_clearance.json').write_text(json.dumps(clearance_report,indent=2))
                 packet['observed_surface_clearance']={'checked_by_program':not getattr(self.hub,'ik_only',False),
                     'geometry_extracted':True,'complete_collision_planning':False}
-                if state['gripper_command'] != -1.:
-                    carried_id=getattr(self.hub,'carried_target_id',None)
+                if configuration_close:
+                    packet['observed_surface_clearance']['configuration_close'] = True
+                elif state['gripper_command'] != -1.:
                     if reference and carried_id and reference['object_id']!=carried_id:
                         reference=None
                     carried_id=carried_id or (reference['object_id'] if reference else None)
@@ -387,7 +466,8 @@ class NumericalCompiler:
                             reference['local_xyz_m'],reference['source_step'],preserve_reference=True,
                             reference_rgb=reference.get('rgb'))
                         if not held.get('reference_available'):
-                            suspend(reference,state['step'],held.get('reason','Retained point set is unsupported'))
+                            suspend(reference, state['step'], held.get('reason', 'Retained point set is unsupported'),
+                                depth_support=held.get('visible_support'))
                         elif reference.get('validity')=='suspended':
                             visible=held.get('visible_support') or {}
                             if visible.get('status')=='insufficient_visibility':
@@ -438,8 +518,47 @@ class NumericalCompiler:
                 facts.write_text(json.dumps(evidence,indent=2,allow_nan=False))
         return clearance
 
+    def _recent_carry_frames(self, state, reference):
+        from .perception import CAMERAS
+
+        event = self.hub.episode_state.data.get('last_gripper_event') or {}
+        if event.get('grasp_epoch') != reference['grasp_epoch'] or event.get('command') != 'close':
+            return []
+        start = max(event['source_step'], reference['source_step'], reference.get('relocalized_at_step', 0))
+        history, steps = [], set()
+        for identity, frames in reversed(self.hub.observations.items()):
+            if not all(camera in frames for camera in CAMERAS):
+                continue
+            pair = [frames[camera] for camera in CAMERAS]
+            source_step = pair[0]['step']
+            if not start <= source_step < state['step'] or pair[1]['step'] != source_step or source_step in steps:
+                continue
+            try:
+                saved = json.loads((self.hub.run/'observations'/identity/'observation.json').read_text())
+                prior = saved['state']
+            except (OSError, ValueError, KeyError):
+                continue
+            if saved.get('observation_id') != identity or prior.get('step') != source_step:
+                continue
+            history.append((prior, pair))
+            steps.add(source_step)
+            if len(steps) == 4:
+                break
+        return history
+
+    def review_carry_samples(self, clearance):
+        from .carry_reference import active_reference
+
+        reference = active_reference(self.hub)
+        if reference is None or clearance is None:
+            return None, {'status': 'carry_history_unavailable'}
+        state = self.hub.robot.state()
+        history = self._recent_carry_frames(state, reference)
+        return clearance.review_carried_samples(state, history)
+
     def _compile_selection(self, step, selection, packet, cloud_views, clearance, description, folder, prefix):
         audit=None;check={};validation_stage='output';params=selection;checked_route=None;prepared_motion=None
+        push = reached = original_motion = None
         try:
             schema=BINDING if step['primitive']=='move' else parameter_schema(step)
             Draft202012Validator(schema).validate(selection)
@@ -454,12 +573,430 @@ class NumericalCompiler:
                     pose=params
                 audit.update(grounding_source_step=packet.get('grounding_source_step',packet['source_step']),
                     execution_source_step=description['source_step'],execution_observation_id=description['observation_id'])
+                landing_height = step.get('_measured_landing')
+                if landing_height:
+                    position = list(pose['position'])
+                    position[2] += landing_height['height_shift_m']
+                    audit['authored_compiled_pose'] = pose
+                    pose = params = {**pose, 'position': position}
+                    audit.update(compiled_pose=pose, measured_landing=landing_height)
+                pair = step.get('_placement_pair')
+                if pair and pair['phase'] == 'landing':
+                    import numpy as np
+                    from .placement_pair import rebound_landing, support_provenance
+                    validation_stage = 'local_transit'
+                    if support_provenance(audit) != pair['previous']['support_provenance']:
+                        raise ValueError('Paired landing support anchor changed since the approach')
+                    nominal_landing = pose
+                    requested = np.asarray(audit['anchor_world_xyz_m']) + audit['offset_world_m']
+                    reference_quaternion = pair['previous'].get('landing_reference_quaternion_xyzw')
+                    pose = params = rebound_landing(packet['eef'], carried, requested,
+                        pair['previous']['landing_adjustment'], pair['slack'], reference_quaternion=reference_quaternion)
+                    if pose is None:
+                        raise ValueError('Paired landing requires a change outside the authorized range')
+                    audit.update(nominal_compiled_pose=nominal_landing, compiled_pose=pose,
+                                 paired_landing_adjustment=pair['previous']['landing_adjustment'])
+                    if reference_quaternion is not None:
+                        audit['paired_landing_reference_quaternion_xyzw'] = reference_quaternion
+                grasp = None
+                if '_grasp_preview' in step:
+                    from .grasp_repair import GRASP_PAIR_BUDGET_S, GraspPreview
+                    grasp = GraspPreview(clearance, packet, audit, cloud_views,
+                        step['_grasp_preview']['final'], step['grasp_pose_slack'])
+                    previous_check = step['_grasp_preview'].get('previous')
+                    if previous_check is None and step.get('_stopped_move'):
+                        stopped_audit = step['_stopped_move']['compiled']['audit']
+                        follow = stopped_audit['local_transit_detour'].get('grasp_followup') or {}
+                        if 'closing_axis_roll_deg' in follow.get('adjustment', {}):
+                            if follow['anchor_world_xyz_m'] != audit['anchor_world_xyz_m']:
+                                raise ValueError('Paired roll grasp anchor changed at the motion stop')
+                            grasp.locked_followup = follow
+                    if previous_check is not None:
+                        validation_stage = 'local_transit'
+                        if (previous_check.get('status') != 'supported'
+                                or previous_check['anchor_world_xyz_m'] != audit['anchor_world_xyz_m']):
+                            raise ValueError('The grasp waypoint has no valid paired approach preview')
+                        nominal_grasp_pose = grasp.contact_nominal(pose, previous_check)
+                        pose = params = grasp.adjusted_pose(nominal_grasp_pose, previous_check['adjustment'])
+                        audit.update(nominal_compiled_pose=nominal_grasp_pose, compiled_pose=pose,
+                            grasp_pose_adjustment=previous_check['adjustment'])
+                stopped = step.get('_stopped_move')
+                stop_grasp_changed = False
+                if stopped:
+                    prior = stopped['compiled']
+                    pose = params = deepcopy(prior['parameters'])
+                    audit['compiled_pose'] = pose
+                    audit['stopped_motion_artifact_id'] = prior['compiled_motion']['artifact_id']
+                    if pair and pair['phase'] == 'landing_recovery':
+                        from .placement_pair import support_provenance
+                        release = prior['audit']['local_transit_detour']['release_check']
+                        if support_provenance(audit) != release['pair_support']:
+                            raise ValueError('Paired landing support anchor changed at the motion stop')
+                        nominal_landing = prior['audit']['nominal_compiled_pose']
+                        audit['nominal_compiled_pose'] = nominal_landing
+                    if grasp is not None and previous_check is not None:
+                        nominal_grasp_pose = prior['audit']['nominal_compiled_pose']
+                        audit['nominal_compiled_pose'] = nominal_grasp_pose
+                        if not stopped['progressing'] and clearance is not None:
+                            validation_stage = 'local_transit'
+                            state = self.hub.robot.state()
+                            try:
+                                candidate = grasp.preview({'planned': {'joint_target_final': state['q']}},
+                                    time.perf_counter() + 3., nominal=nominal_grasp_pose, excluded_pose=pose)
+                            finally:
+                                clearance.set_state(state)
+                            audit['stopped_grasp_preview'] = candidate
+                            prefix.with_suffix('.compiled.json').write_text(json.dumps(audit,indent=2))
+                            if candidate['status'] != 'supported':
+                                raise ValueError('Stopped grasp has no supported adjustment: ' + candidate['status'])
+                            stop_grasp_changed = True
+                            pose = params = grasp.adjusted_pose(nominal_grasp_pose, candidate['adjustment'])
+                            audit.update(compiled_pose=pose, grasp_pose_adjustment=candidate['adjustment'])
                 prefix.with_suffix('.compiled.json').write_text(json.dumps(audit,indent=2))
-                if getattr(self.hub,'ik_only',False) and hasattr(self.hub.executor,'prepare_motion'):
+                if 'linear_push' in step and hasattr(self, 'monitor_linear_push'):
+                    from .linear_push import validate_push_waypoint
+                    validation_stage = 'linear_push'
+                    validate_push_waypoint(step, [selection])
+                    push = self.monitor_linear_push(step, selection)
+                    push.set_entry_hand_geometry(packet.get('robot_gripper_geometry'))
+                    reached = push.at_entry()
+                    if reached is None:
+                        # The waypoint authorizes a ceiling. The observed object
+                        # relation, plus real pads, defines the stopping goal.
+                        pose = params = push.goal_pose()
+                        audit['linear_push_goal_pose'] = deepcopy(pose)
+                        audit['compiled_pose'] = deepcopy(pose)
+                if reached is not None:
+                    check = {'path_checked': False, 'robot_actions': 0, 'linear_push_already_at_target': True}
+                elif getattr(self.hub,'ik_only',False) and hasattr(self.hub.executor,'prepare_motion'):
+                    from .kinematics import IKError
                     from .timing import timings_for
                     validation_stage='ik_path'
+                    detour = step.get('_local_detour')
+                    numerical_error = None
                     with timings_for(self.hub).scope('numerical_motion_compilation'):
-                        prepared_motion=self.hub.executor.prepare_motion([pose])
+                        try:
+                            options = {'settle_steps': 8} if stopped else {}
+                            search = self.hub.executor.ik.limit_search(timeout_s=2.) if stopped else nullcontext()
+                            with search:
+                                prepared_motion=self.hub.executor.prepare_motion([pose], **options)
+                        except IKError as exc:
+                            if not detour or step.get('_same_goal_only'):
+                                raise
+                            numerical_error = exc
+                        except RuntimeError as error:
+                            if str(error).startswith('Insufficient episode budget'):
+                                validation_stage = 'physical_budget'
+                                raise ValueError(str(error)) from error
+                            raise
+                    if detour:
+                        from .carry_reference import active_reference
+                        from .transit_repair import repair_transit
+                        original_motion = prepared_motion
+                        source = self.hub.robot.state()
+                        held_geometry = packet.get('carried_observed_geometry') or {}
+                        carry_history = None
+                        if clearance is not None and held_geometry.get('reference_id'):
+                            reference = active_reference(self.hub)
+                            if reference is not None and all(held_geometry.get(key) == reference[key] for key in
+                                    ('reference_id', 'grasp_epoch', 'relation_revision')):
+                                carry_history = lambda: self._recent_carry_frames(source, reference)
+                        placement = detour['placement']
+                        stopped_position_slack_m = 0.
+                        if placement is not None:
+                            shift = (detour['slack'] or {}).get('max_position_m', 0.)
+                            if (detour['slack'] or {}).get('lateral_only'):
+                                shift = 0.
+                            placement = {**placement, 'anchor': audit['anchor_world_xyz_m'],
+                                'max_release_gap_m': max(0., audit['offset_world_m'][2]) + shift + .005}
+                            if pair and pair['phase'] == 'landing_recovery':
+                                placement['max_release_gap_m'] = release['max_release_gap_m']
+                            if placement['reference'] is not None:
+                                from .placement_pair import support_provenance
+                                proof = support_provenance(audit)
+                                if landing_height:
+                                    placement.update(anchor=landing_height['support_world_m'], support_at_displaced_landing=True,
+                                                     measured_support={'owner': step['reference_target_id'], 'selected_point': proof})
+                                    proof = {}
+                                elif not pair:
+                                    from .placement_repair import displaced_landing_support
+                                    measured = displaced_landing_support(clearance, source, pose, placement['anchor'],
+                                        audit['offset_world_m'], placement['max_release_gap_m'])
+                                    if measured is not None:
+                                        placement.update(anchor=measured['anchor'], support_at_displaced_landing=True)
+                                        audit['displaced_landing_support'] = measured
+                                        proof = {}
+                                if stopped and not pair:
+                                    previous_review = (prior['audit'].get('placement_stop_review') or {})
+                                    saved_proof = proof if 'cloud_view_id' in proof else None
+                                    if (previous_review.get('reference') == placement['reference']
+                                            and previous_review.get('target_id') == placement['target_id']
+                                            and previous_review.get('anchor') == placement['anchor']
+                                            and previous_review.get('support_anchor_provenance') == saved_proof):
+                                        placement['max_release_gap_m'] = previous_review['max_release_gap_m']
+                                        stopped_position_slack_m = detour.get('stopped_position_slack_m', 0.)
+                                audit['placement_stop_review'] = {
+                                    **placement, **({'support_anchor_provenance': proof}
+                                        if 'cloud_view_id' in proof else {})}
+                        with timings_for(self.hub).scope('local_transit_repair'):
+                            slack = None if step.get('_same_goal_only') else detour['slack']
+                            budget = 4. if stopped else (3.5 if slack is not None else 1.50)
+                            grasp_entry = None
+                            if (grasp is not None and previous_check is not None
+                                    and not stopped and not step.get('_same_goal_only')):
+                                grasp_entry = (grasp, nominal_grasp_pose)
+                            if grasp is not None and (previous_check is None or grasp_entry is not None):
+                                budget = max(budget, GRASP_PAIR_BUDGET_S)
+                            paired_landing = pair and pair['phase'] in ('landing', 'landing_recovery')
+                            if paired_landing:
+                                landing_deadline = time.perf_counter() + budget
+                                from .placement_pair import candidate_support, has_current_dual_depth, support_provenance
+                                from .placement_repair import release_evidence
+                                from .transit_repair import _check_route
+                                if not has_current_dual_depth(clearance, source):
+                                    raise ValueError('Paired landing lacks both actual depth views')
+                                proof = support_provenance(audit)
+                                support_geom, evidence = candidate_support(clearance, source, cloud_views, proof)
+                                support_diagnostic = {}
+                                release = release_evidence(support_geom, pose, placement['anchor'],
+                                                           placement['max_release_gap_m'], diagnostic=support_diagnostic)
+                                repair = {'status': 'paired_landing_unsupported', 'original_goal': nominal_landing,
+                                          'support_history': evidence, 'landing_support': support_diagnostic}
+                                if release is not None and prepared_motion is None:
+                                    repair['paired_landing_route'] = {'status': 'ik_unavailable', 'reason': str(numerical_error)}
+                                if release is not None and prepared_motion is not None:
+                                    reserved = len(prepared_motion['trajectory']) + prepared_motion['settle_steps']
+                                    remaining = self.hub.robot.max_steps - source['step']
+                                    if reserved + placement['release_steps'] <= remaining:
+                                        if stopped and not stopped['progressing']:
+                                            chosen, route = repair_transit(self.hub.executor, support_geom, prepared_motion,
+                                                max_insertions=detour['max_insertions'], placement=placement,
+                                                budget_s=budget, stopped_move=True, require_detour=True)
+                                            if route['status'] == 'repaired':
+                                                prepared_motion = chosen
+                                                repair.update(inserted_waypoints=route['inserted_waypoints'],
+                                                              paired_landing_recovery_search=route)
+                                                checked = route['attempts'][-1]
+                                            else:
+                                                checked = route
+                                        else:
+                                            support_geom.set_state(source)
+                                            checked = _check_route(support_geom, prepared_motion,
+                                                landing_deadline, release, all_commands=True)
+                                        repair['paired_landing_route'] = checked
+                                        if checked['status'] == 'no_overlap_at_samples':
+                                            repair.update(status='repaired', chosen_goal=pose,
+                                                chosen_artifact_id=prepared_motion['artifact_id'], endpoint_adjusted=True,
+                                                release_check={**placement, 'pair_support': proof})
+                                    else:
+                                        repair['paired_landing_route'] = {'status': 'physical_budget_unavailable'}
+                                if (repair['status'] != 'repaired' and pair['phase'] == 'landing'
+                                        and time.perf_counter() < landing_deadline):
+                                    from .placement_pair import search_current_landing
+                                    reviewed, review = self.review_carry_samples(clearance)
+                                    repair['carry_sample_review'] = review
+                                    if reviewed is not None:
+                                        reviewed_support, history = candidate_support(reviewed, source, cloud_views, proof)
+                                        chosen, search = search_current_landing(self.hub.executor, reviewed, reviewed_support,
+                                            source, placement['anchor'], requested,
+                                            reference_quaternion or nominal_landing['quaternion_xyzw'], pair['slack'],
+                                            placement, landing_deadline)
+                                        repair['current_landing_search'] = search
+                                        if chosen is not None:
+                                            prepared_motion = chosen
+                                            audit['paired_landing_adjustment'] = search['adjustment']
+                                            repair.update(status='repaired', chosen_goal=search['chosen_goal'],
+                                                chosen_artifact_id=chosen['artifact_id'], endpoint_adjusted=True,
+                                                paired_landing_route=search['route'], support_history=history,
+                                                release_check={**placement, 'pair_support': proof, 'temporal_carry_check': True})
+                            else:
+                                preview_geometry = clearance
+
+                                def keep_reviewed_geometry(geometry):
+                                    nonlocal preview_geometry
+                                    preview_geometry = geometry
+
+                                history_geometry = None
+                                support_history = None
+                                provenance = (audit.get('placement_stop_review') or {}).get(
+                                    'support_anchor_provenance')
+
+                                def measured_placement_support():
+                                    nonlocal history_geometry, support_history
+                                    if history_geometry is None:
+                                        from .placement_pair import candidate_support, has_current_dual_depth
+                                        history_geometry = clearance
+                                        if has_current_dual_depth(clearance, source):
+                                            try:
+                                                history_geometry, support_history = candidate_support(
+                                                    clearance, source, cloud_views, provenance)
+                                            except (KeyError, OSError, ValueError):
+                                                support_history = {'status': 'source_unavailable', 'samples_retained': 0}
+                                    return history_geometry
+
+                                configuration_close = (packet.get('observed_surface_clearance') or {}).get(
+                                    'configuration_close', False)
+                                configuration_entry = detour.get('configuration_close_entry')
+                                configuration_evidence = None
+                                if configuration_close and configuration_entry and original_motion is None:
+                                    configuration_evidence = self.configuration_close_evidence(
+                                        configuration_entry, description, source)
+                                prepared_motion, repair = repair_transit(self.hub.executor, clearance, original_motion,
+                                    slack=slack,
+                                    budget_s=budget,
+                                    fixed_goal=bool(step.get('_same_goal_only')),
+                                    max_insertions=detour['max_insertions'] if not step.get('_same_goal_only') else 0,
+                                    placement=placement, goal=pose, source=source,
+                                    ik_error=str(numerical_error) if numerical_error else None,
+                                    grasp_preview=grasp if grasp is not None and previous_check is None else None,
+                                    grasp_entry=grasp_entry,
+                                    configuration_close=configuration_close,
+                                    configuration_close_evidence=configuration_evidence,
+                                    carry_history=carry_history,
+                                    on_carry_review=(keep_reviewed_geometry if pair and pair['phase'] == 'approach' else None),
+                                    placement_support_geometry=measured_placement_support if provenance else None,
+                                    stalled_placement_shift_m=stopped_position_slack_m,
+                                    stopped_move=bool(stopped), require_detour=bool(
+                                        stopped and not stopped['progressing'] and not stop_grasp_changed))
+                                if support_history is not None:
+                                    repair['support_history'] = support_history
+                                if (pair and pair['phase'] == 'approach' and not step.get('_same_goal_only')
+                                        and repair['status'] in ('fixed_endpoint_overlap',
+                                            'no_supported_detour', 'ik_unavailable', 'no_overlap_at_samples', 'repaired')):
+                                    from .placement_pair import preview_placement_candidate
+                                    direct_approach = repair['status'] == 'no_overlap_at_samples'
+                                    approach_available = direct_approach or repair['status'] == 'repaired'
+                                    fixed_approach = prepared_motion if approach_available else None
+                                    approach_goal = fixed_approach['planned']['waypoints'][-1] if fixed_approach else pose
+                                    candidate, follow = preview_placement_candidate(
+                                        self.hub.executor, preview_geometry, approach_goal, cloud_views, audit, pair,
+                                        fixed_approach=fixed_approach)
+                                    if preview_geometry is not clearance:
+                                        follow['used_reviewed_carry_geometry'] = True
+                                    repair['placement_pair_preview'] = follow
+                                    adjustment = follow.get('landing_adjustment', {})
+                                    landing_changed = any(any(adjustment.get(key, ()))
+                                        for key in ('tool_rotvec_rad', 'bottom_delta_world_m'))
+                                    if candidate is not None and (fixed_approach is None or landing_changed):
+                                        if fixed_approach is not None:
+                                            follow['use_if_nominal_fails'] = True
+                                        chosen_goal = candidate['planned']['waypoints'][-1]
+                                        repair.update(status='repaired', endpoint_adjusted=chosen_goal != pose,
+                                            chosen_goal=chosen_goal, chosen_artifact_id=candidate['artifact_id'],
+                                            placement_followup=follow, retained_direct_approach=direct_approach)
+                                        prepared_motion = candidate
+                            if detour.get('recognized_free_standoff'):
+                                repair['recognized_free_standoff'] = True
+                            if grasp_entry is not None:
+                                actual = repair.get('actual_input_grasp_check')
+                                if actual is not None:
+                                    actual.setdefault('adjustment', audit['grasp_pose_adjustment'])
+                                    audit['grasp_pose_adjustment'] = actual['adjustment']
+                            elif grasp is not None and previous_check is not None and prepared_motion is not None:
+                                state = prepared_motion['source_state']
+                                try:
+                                    count = grasp.assess_configuration(nominal_grasp_pose,
+                                        prepared_motion['planned']['joint_target_final'])
+                                finally:
+                                    self.hub.executor.ik.fk(state['q'])
+                                repair['actual_input_grasp_check'] = {
+                                    'shared_gap_samples': count, 'adjustment': audit['grasp_pose_adjustment']}
+                                if count is None or repair['status'] != 'no_overlap_at_samples':
+                                    repair['status'] = 'grasp_contact_path_unavailable'
+                            if stopped and repair['status'] in ('repaired', 'no_overlap_at_samples'):
+                                previous_route = prior['audit'].get('local_transit_detour') or {}
+                                previous_release = previous_route.get('release_check')
+                                if previous_release and previous_release.get('verify_opening'):
+                                    if (prior['audit'].get('placement_stop_review') != audit.get('placement_stop_review')
+                                            or not prior['audit'].get('nominal_compiled_pose')):
+                                        raise ValueError('Original opening or held reference changed at the motion stop')
+                                    audit['nominal_compiled_pose'] = prior['audit']['nominal_compiled_pose']
+                                    repair['release_check'] = previous_release
+                                elif previous_release and not repair.get('release_check'):
+                                    repair['release_check'] = previous_release
+                                continuation_steps = len(prepared_motion['trajectory']) + prepared_motion['settle_steps']
+                                if continuation_steps > 40:
+                                    repair['status'] = 'continuation_step_budget'
+                                followup = previous_route.get('placement_followup')
+                                if followup is not None:
+                                    remaining = self.hub.robot.max_steps - source['step']
+                                    if continuation_steps + followup['planned_followup_steps'] <= remaining:
+                                        repair.update(placement_followup=followup,
+                                                      chosen_artifact_id=prepared_motion['artifact_id'])
+                                    else:
+                                        repair['status'] = 'paired_continuation_step_budget'
+                        if detour.get('default_standoff_translation') and slack is not None:
+                            repair['default_standoff_translation_m'] = slack['max_position_m']
+                        if detour.get('inferred_transport'):
+                            repair['inferred_transport'] = True
+                            if prepared_motion is original_motion and not stopped:
+                                repair.pop('release_check', None)
+                            if (original_motion is not None and not stopped
+                                    and repair['status'] in ('fixed_endpoint_overlap', 'no_supported_detour')):
+                                prepared_motion = original_motion
+                                repair.update(repair_status=repair['status'], status='nominal_after_no_repair')
+                        lateral_landing = (repair.get('endpoint_adjusted') and repair.get('release_check')
+                            and repair.get('chosen_goal', {}).get('position', [])[:2] != pose['position'][:2])
+                        if (detour.get('release_opening') and not step.get('_same_goal_only') and not stopped and not pair
+                                and (repair.get('original_route') or {}).get('status') == 'overlap'
+                                and (repair['status'] in ('nominal_after_no_repair', 'fixed_endpoint_overlap',
+                                                          'no_supported_detour') or lateral_landing)):
+                            from .contained_release import higher_release
+                            started = time.perf_counter()
+                            with timings_for(self.hub).scope('contained_release_search'):
+                                alternative = higher_release(self, clearance, source, cloud_views, audit,
+                                                             detour['release_opening'], pose)
+                            repair['opening_search_wall_s'] = time.perf_counter() - started
+                            repair['wall_s'] = repair.get('wall_s', 0.) + repair['opening_search_wall_s']
+                            if alternative is not None:
+                                prepared_motion, evidence = alternative
+                                repair.update(status='repaired', endpoint_adjusted=True,
+                                    chosen_goal=evidence['chosen_goal'], chosen_artifact_id=prepared_motion['artifact_id'],
+                                    measured_opening=evidence, inserted_waypoints=[],
+                                    release_check={**placement, 'verify_opening': True})
+                        if landing_height:
+                            repair['measured_landing'] = landing_height
+                            if prepared_motion and repair['status'] in ('no_overlap_at_samples', 'repaired'):
+                                from .transit_repair import _check_route
+                                try:
+                                    contact = None
+                                    if placement:
+                                        from .placement_repair import release_evidence
+                                        contact = release_evidence(clearance, pose, placement['anchor'],
+                                                                   placement['max_release_gap_m'])
+                                    route = _check_route(clearance, prepared_motion, time.perf_counter() + 2.,
+                                                         support_contact=contact, all_commands=True)
+                                finally:
+                                    clearance.set_state(source)
+                                repair['measured_landing_route'] = route
+                                if route['status'] != 'no_overlap_at_samples':
+                                    repair['status'] = 'measured_landing_route_unavailable'
+                            else:
+                                repair['status'] = 'measured_landing_route_unavailable'
+                        audit['local_transit_detour'] = repair
+                        if repair.get('endpoint_adjusted'):
+                            audit.setdefault('nominal_compiled_pose', audit['compiled_pose'])
+                            audit['compiled_pose'] = params = repair['chosen_goal']
+                        prefix.with_suffix('.compiled.json').write_text(json.dumps(audit, indent=2))
+                        self.hub.emit({'event': 'local_transit_detour', 'source_step': description['source_step'],
+                            'observation_id': description['observation_id'], **repair})
+                        if (original_motion and not paired_landing
+                                and repair['status'] in ('repaired', 'fixed_endpoint_overlap', 'no_supported_detour')):
+                            (folder/'original_compiled_motion.json').write_text(
+                                json.dumps(original_motion, allow_nan=False))
+                        pair_unavailable = (grasp is not None and previous_check is None
+                                            and not repair.get('grasp_followup')
+                                            and repair['status'] != 'ik_unavailable')
+                        stopped_unavailable = stopped and repair['status'] not in ('repaired', 'no_overlap_at_samples')
+                        if pair_unavailable or stopped_unavailable or repair['status'] in (
+                                'fixed_endpoint_overlap', 'no_supported_detour', 'grasp_contact_path_unavailable',
+                                'paired_landing_unsupported', 'closed_configuration_overlap',
+                                'measured_landing_route_unavailable'):
+                            check.update(ik_pass=prepared_motion is not None, path_checked=prepared_motion is not None)
+                            validation_stage = 'local_transit'
+                            raise ValueError('Authorized move has no supported route: ' + repair['status'])
+                        if prepared_motion is None:
+                            raise numerical_error
                     recorded=prepared_motion['planned']
                     check={'ik_pass':True,'path_checked':True,'collision_checked':False,
                         'robot_actions':0,'joint_positions':recorded['joint_target_final'],
@@ -474,8 +1011,13 @@ class NumericalCompiler:
                     self.hub.executor.ik.cartesian_path(self.hub.robot.state()['q'],pose['position'],pose['quaternion_xyzw'])
                     check['path_checked']=True
                 if getattr(self.hub,'ik_only',False):
-                    check.update(mode='ik_only',collision_checked=False,observed_surface_checked=False)
-                elif clearance is not None:
+                    route = (audit or {}).get('local_transit_detour')
+                    check.update(mode='ik_only' if route is None else 'ik_with_local_detours',
+                                 collision_checked=False, observed_surface_checked=route is not None and
+                                 route['status'] in ('repaired', 'no_overlap_at_samples', 'separating_proxy_overlap'))
+                    if route is not None:
+                        check['observed_surface_status'] = route['status']
+                elif clearance is not None and reached is None:
                     validation_stage='observed_surface'
                     checked_route=clearance.plan(self.hub.robot.state(),pose)
                     check['observed_surface_check']=checked_route
@@ -484,6 +1026,28 @@ class NumericalCompiler:
             if type(exc).__name__ not in ('IKError','ValueError','ValidationError','JSONDecodeError'):raise
             value={'ik_pass':check.get('ik_pass',False if validation_stage=='ik_endpoint' else None),
                 'path_checked':check.get('path_checked',False),'failure_stage':validation_stage,'error':str(exc),'executed':False}
+            if validation_stage == 'ik_path' and getattr(exc, 'path_failure', None):
+                value['ik_path_failure'] = exc.path_failure
+            repair = (audit or {}).get('local_transit_detour') or {}
+            if repair.get('status') == 'closed_configuration_overlap' and prepared_motion is not None:
+                overlap = repair['robot_only_overlap_evidence']
+                value['observed_route_rejection'] = {
+                    'observation_id': description['observation_id'],
+                    'compiled_motion_id': prepared_motion['artifact_id'],
+                    'endpoint_sampled': overlap['endpoint_sampled'],
+                    'endpoint_joint_target_rad': prepared_motion['planned']['joint_target_final'],
+                    'arm_parts_with_overlap': [part for part in overlap['parts_with_overlap']
+                                               if part['part_role'] == 'arm'],
+                    'scope': overlap['scope']}
+            elif validation_stage == 'local_transit':
+                contact_review = (repair.get('nominal_contact_review') or {}).get('route') or {}
+                route = (contact_review if contact_review.get('status') == 'overlap'
+                         else repair.get('original_route') or {})
+                if route.get('status') == 'overlap':
+                    rejection = observed_route_rejection(route, description['observation_id'], original_motion)
+                    value['observed_route_rejection'] = rejection
+                    if rejection['location'] == 'start':
+                        value['error'] = 'Observed overlap at the actual start configuration before dispatch.'
             if validation_stage=='observed_surface':value['observed_clearance_passed']=False
             self.hub.journal.pose({'model':getattr(self,'parameter_source','agent_a'),'source_step':description['source_step'],
                 'primitive':step['primitive'],'raw_answer':selection,**value})
@@ -493,12 +1057,29 @@ class NumericalCompiler:
             raise failure from exc
         if self.hub.robot.steps!=description['source_step']:
             raise BindingUnavailable('State advanced during local compilation')
+        overlap = None
+        if prepared_motion is not None and hasattr(clearance, 'trajectory_overlap_evidence'):
+            try:
+                geometry_preview = clearance.trajectory_overlap_evidence(
+                    prepared_motion['source_state'], prepared_motion['trajectory'])
+            except Exception as exc:
+                # A diagnostic must not reject or replace a usable sealed trajectory.
+                geometry_preview = {'status': 'unavailable', 'error_type': type(exc).__name__}
+            self.hub.emit({'event': 'compiled_motion_surface_evidence',
+                'source_step': description['source_step'], 'observation_id': description['observation_id'],
+                'compiled_motion_id': prepared_motion['artifact_id'], **geometry_preview})
+            if geometry_preview.get('parts_with_overlap'):
+                overlap = {'entry_step': description['source_step'], 'observation_id': description['observation_id'],
+                    'compiled_motion_id': prepared_motion['artifact_id'], 'scope': geometry_preview['scope'],
+                    'parts_with_overlap': geometry_preview['parts_with_overlap']}
         self.hub._bound_checked_route=checked_route
         self.hub.journal.pose({'model':getattr(self,'parameter_source','agent_a'),'source_step':description['source_step'],
             'primitive':step['primitive'],'proposal':params,**check,'executed':False})
         (folder/'parameters.json').write_text(json.dumps(params,indent=2))
         return {'parameters':params,'needs_observation':False,'audit':audit,'check':check,
-            'checked_route':checked_route,'compiled_motion':prepared_motion}
+            'checked_route':checked_route,'compiled_motion':prepared_motion,
+            **({'linear_push_monitor': push, 'linear_push_at_entry': reached} if push is not None else {}),
+            **({'observed_trajectory_overlap': overlap} if overlap is not None else {})}
 
     def recover_compile(self, failure, folder):
         """T1 changes numerical joint seeds only; target/pose/reference stay exact."""
@@ -511,13 +1092,24 @@ class NumericalCompiler:
             raise BindingUnavailable('T1 cannot use a stale compilation state')
         folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
         with self.hub.executor.ik.recovery_search(timeout_s=5.):
-            result=self._compile_selection(step,selection,packet,views,clearance,description,folder,folder/'same_goal')
+            same_goal_step = {**step, '_same_goal_only': True}
+            result=self._compile_selection(same_goal_step,selection,packet,views,clearance,description,folder,folder/'same_goal')
         if failure.audit and result['audit']['compiled_pose']!=failure.audit['compiled_pose']:
             raise RuntimeError('T1 changed the absolute target pose')
         result['ik_recovery_search']=True
         return result
 
-    def compile_step(self, stage_binding, index, actual_description, folder):
+    def recover_stopped_move(self, stage, index, description, folder, compiled, progressing):
+        """Reseal only the unfinished, authorized move from its actual stop."""
+        previous = compiled['compiled_motion']
+        state = self.hub.robot.state()
+        if state['gripper_command'] != previous['source_state']['gripper_command']:
+            raise BindingUnavailable('Gripper command changed during the stopped move')
+        return self.compile_step(stage, index, description, folder,
+            stopped_move={'compiled': compiled, 'progressing': progressing})
+
+    def compile_step(self, stage_binding, index, actual_description, folder, *, revalidated_native_point=None,
+                     stopped_move=None):
         """Resolve one saved expression using fresh real geometry, never an API."""
         from copy import deepcopy
         folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
@@ -536,12 +1128,17 @@ class NumericalCompiler:
         if kind=='previous_motion_converged':
             motions=[r for r in stage_binding.get('execution_receipts',[]) if r.get('primitive') in POSE_ACTIONS]
             if not motions or motions[-1].get('result',{}).get('converged') is not True:
-                return blocked('The preceding actual motion has no converged execution receipt')
+                from .effect_acceptance import accepted_dependency
+                if not motions or not accepted_dependency(stage_binding,index,motions[-1]):
+                    return blocked('The preceding actual motion has no converged execution receipt')
         elif kind!='always':return blocked('Condition requires new semantic/visual evidence: '+kind)
         packet=deepcopy(stage_binding['frozen_packets'][index])
         location=(stage_binding.get('locations') or [{}]*len(stage_binding['plan']['steps']))[index]
         grounding_step=location.get('grounding_source_step',stage_binding['source_step'])
         operation_target=packet.get('operation_reference_target_id',step['target_id'])
+        if revalidated_native_point is not None:
+            packet['revalidated_native_point'] = revalidated_native_point
+            grounding_step = revalidated_native_point['source_step']
         if step['primitive']=='move' and selection['anchor']['kind'] in ('cloud_point','image_point'):
             record=self.hub.journal.data.get('objects',{}).get(operation_target,{})
             if (record.get('invalidated_at_step') is not None and
@@ -558,15 +1155,228 @@ class NumericalCompiler:
         carry_check=bool(carry_hypothesis and command == 1.)
         runtime_step={**step,'primitive':'move'} if carry_check and step['primitive'] not in POSE_ACTIONS else step
         clearance=self._refresh_runtime(packet,runtime_step,actual_description,folder)
-        (folder/'packet.json').write_text(json.dumps({'context':packet,'grounding_observation_id':stage_binding['observation_id'],
-            'execution_observation_id':actual_description['observation_id']},indent=2))
-        self._check_contact_state(packet,stage_binding['frozen_packets'],folder=folder)
-        if step['primitive']=='move' and selection['reference'] in ('held_bottom','held_center') and (
-                clearance is None or clearance.carried_local is None):
-            return blocked('Actual carried surfaces are unavailable for this step reference')
-        result=self._compile_selection(step,selection,packet,stage_binding['cloud_views'][index],clearance,
+        needs_held_geometry = step['primitive'] == 'move' and selection['reference'] in ('held_bottom', 'held_center')
+        artifacts = getattr(self.hub, 'single_a_artifacts', None)
+        try:
+            self._check_contact_state(packet,stage_binding['frozen_packets'],folder=folder)
+            if (needs_held_geometry and (clearance is None or clearance.carried_local is None)
+                    and artifacts is not None and stopped_move is None and reference is not None
+                    and reference['object_id'] == step['target_id'] and reference.get('validity') == 'suspended'
+                    and reference.get('suspension_kind') == 'depth_contradiction'
+                    and reference.get('suspended_at_step') == actual_description['source_step']):
+                from .placement_pair import has_current_dual_depth
+                if has_current_dual_depth(clearance, self.hub.robot.state()):
+                    recovery = artifacts.try_automatic_carried_pose(step['target_id'],
+                        actual_description['observation_id'], packet.get('robot_gripper_geometry'))
+                    packet['carried_geometry_recovery'] = recovery
+                    if recovery['status'] == 'relocalized':
+                        clearance = self._refresh_runtime(packet, runtime_step, actual_description, folder)
+                        self._check_contact_state(packet, stage_binding['frozen_packets'], folder=folder)
+        finally:
+            (folder/'packet.json').write_text(json.dumps({'context':packet,'grounding_observation_id':stage_binding['observation_id'],
+                'execution_observation_id':actual_description['observation_id']},indent=2))
+        if needs_held_geometry and (clearance is None or clearance.carried_local is None):
+            target = step['target_id']
+            if not reference or reference.get('object_id') != target:
+                detail = 'No retained object point set is bound to this grasp.'
+            elif reference.get('validity') == 'suspended':
+                detail = 'The retained point set is suspended.'
+            else:
+                detail = 'The current observation did not establish the required carried geometry.'
+            return blocked(f"Cannot bind {selection['reference']} for {target}. {detail} "
+                "To keep the intended move, use an observed wrist-relative displacement if known, "
+                "or refresh the object geometry before using a held-object reference.")
+        grasp_preview = None
+        if ('grasp_pose_slack' in step and stage_binding.get('locations')
+                and getattr(self.hub, 'local_transit_detours', False)):
+            locations = stage_binding['locations']
+            move_index = location['semantic_step_index']
+            next_same_move = index + 1 < len(locations) and locations[index + 1]['semantic_step_index'] == move_index
+            two_more = index + 2 < len(locations) and locations[index + 2]['semantic_step_index'] == move_index
+            if next_same_move and not two_more:
+                grasp_preview = {'final': stage_binding['selections'][index + 1]}
+            elif not next_same_move:
+                receipts = stage_binding.get('execution_receipts', [])
+                if not receipts:
+                    return blocked('No preceding actual waypoint for the paired grasp preview')
+                previous = receipts[-1]
+                follow = previous['result'].get('local_transit_detour', {}).get('grasp_followup', {})
+                preceding_step = (stopped_move['compiled']['compiled_motion']['source_state']['step']
+                                  if stopped_move else actual_description['source_step'])
+                if (previous['location']['semantic_step_index'] != move_index
+                        or previous['location']['waypoint_index'] != location['waypoint_index'] - 1
+                        or previous['source_step'] != preceding_step):
+                    return blocked('The paired grasp preview is not from the actual preceding waypoint')
+                grasp_preview = {'final': selection, 'previous': follow}
+        carry = packet.get('carried_observed_geometry') or {}
+        hold = (carry.get('visible_support') or {}).get('status')
+        pad_reference = (step['primitive'] == 'move'
+            and selection['reference'] in ('pad_0', 'pad_1', 'pad_midpoint'))
+        supported_carry = (command == 1. and hold == 'supported' and carry.get('reference_available') is True
+            and carry.get('object_id') == step['target_id']
+            and clearance is not None and clearance.carried_local is not None)
+        supported_carry_move = supported_carry and step['target_id'] != operation_target
+        carrying_with_pad_reference = pad_reference and supported_carry_move
+        open_pad_approach = pad_reference and command == -1.
+        configured_pad_approach = pad_reference and (packet.get('observed_surface_clearance') or {}).get(
+            'configuration_close', False)
+        standoff_policy = None
+        has_locations = bool(stage_binding.get('locations'))
+        detours_enabled = getattr(self.hub, 'local_transit_detours', False)
+        pad_standoff = (open_pad_approach or configured_pad_approach) and step['target_id'] == operation_target
+        held_standoff = supported_carry_move and selection.get('reference') in ('held_bottom', 'held_center')
+        if (step['primitive'] == 'move' and 'grasp_pose_slack' not in step and 'linear_push' not in step
+                and has_locations and detours_enabled and clearance is not None and (pad_standoff or held_standoff)):
+            from .transit_repair import standoff_repair_policy
+            standoff_policy = standoff_repair_policy(stage_binding, index)
+        automatic_standoff = standoff_policy is not None and 'allow_local_detour' not in step
+        inferred_transport = (step['primitive'] == 'move' and 'allow_local_detour' not in step
+            and not automatic_standoff and 'linear_push' not in step and supported_carry
+            and selection['reference'] in ('eef', 'held_bottom', 'held_center')
+            and (supported_carry_move or selection['anchor']['kind'] == 'current_eef'))
+        if (step['primitive'] == 'move' and (step.get('allow_local_detour') is True or automatic_standoff or inferred_transport)
+                and (grasp_preview is not None or carrying_with_pad_reference or open_pad_approach
+                     or configured_pad_approach
+                     or selection['reference'] in ('eef', 'held_bottom', 'held_center'))
+                and has_locations and detours_enabled):
+            from .placement_repair import placement_context
+            from .transit_repair import default_landing_slack, endpoint_slack_for, remaining_insertions
+            following = stage_binding['plan']['steps'][index + 1:index + 2]
+            fixed_contact = (open_pad_approach and not grasp_preview and following
+                and stage_binding['locations'][index + 1]['semantic_step_index'] != location['semantic_step_index']
+                and following[0]['primitive'] == 'set_gripper' and following[0].get('command') == 'close')
+            slack = None if fixed_contact else endpoint_slack_for(stage_binding, index)
+            if not fixed_contact and standoff_policy is not None:
+                slack = standoff_policy['slack']
+            placement = placement_context(stage_binding, index, self.hub, visible_hold=hold == 'supported')
+            if slack is None and supported_carry_move and placement and placement['reference'] is not None:
+                slack = default_landing_slack(step, location['waypoint_index'])
+            step = {**step, '_local_detour': {'slack': slack,
+                'max_insertions': (0 if grasp_preview and 'previous' in grasp_preview
+                                   else remaining_insertions(stage_binding, index)),
+                'placement': placement,
+                **({'inferred_transport': True} if inferred_transport else {}),
+                **({'recognized_free_standoff': True} if automatic_standoff else {}),
+                **({'default_standoff_translation': True} if standoff_policy and
+                    standoff_policy['default_translation'] else {})}}
+            if placement and placement['reference'] and not stopped_move:
+                from .contained_release import opening_permission
+                permission = opening_permission(stage_binding, index, self.handoff, placement)
+                if permission is not None:
+                    step['_local_detour']['release_opening'] = permission
+            configuration_entry = stage_binding.get('_configuration_close_entry')
+            if (configuration_entry and configured_pad_approach and stopped_move is None
+                    and step.get('allow_local_detour') is True
+                    and configuration_entry['next_index'] == index):
+                step['_local_detour']['configuration_close_entry'] = configuration_entry
+            if grasp_preview is not None:
+                step['_grasp_preview'] = grasp_preview
+            elif stopped_move is None and not automatic_standoff:
+                from .placement_pair import has_current_dual_depth, placement_pair_context
+                pair = placement_pair_context(stage_binding, index, self.hub, visible_hold=hold == 'supported',
+                    current_dual_depth=has_current_dual_depth(clearance, self.hub.robot.state()))
+                if pair and pair['phase'] == 'invalid_landing':
+                    return blocked(pair['reason'])
+                if pair is not None:
+                    step['_placement_pair'] = pair
+        authored_step = None
+        if '_local_detour' in step and getattr(self.hub, 'measured_landing_heights', False):
+            from .measured_landing import select_landing_height
+            try:
+                height, first_entry = select_landing_height(stage_binding, index, self.hub, clearance,
+                    supported_carry=supported_carry_move, stopped_move=stopped_move)
+            except BindingUnavailable as exc:
+                return blocked(str(exc))
+            if height is not None:
+                authored_step = step if first_entry else None
+                detour = {**step['_local_detour'], 'slack': None}
+                detour.pop('release_opening', None)
+                step = {**step, '_local_detour': detour, '_measured_landing': height}
+                step.pop('_placement_pair', None)
+        if stopped_move:
+            if '_local_detour' not in step:
+                return blocked('Current geometry no longer supports checked move recovery')
+            previous = stopped_move['compiled']
+            old_route = previous['audit']['local_transit_detour']
+            followup = old_route.get('placement_followup')
+            if followup is not None:
+                from .placement_pair import placement_pair_context
+                current = placement_pair_context(stage_binding, index, self.hub, visible_hold=hold == 'supported')
+                if (current is None or current['release']['reference'] != followup['held_reference']
+                        or current['next_selection'] != followup['original_selection']):
+                    return blocked('The paired approach reference changed at the motion stop')
+            release = old_route.get('release_check') or {}
+            if release.get('pair_support'):
+                current_release = step['_local_detour']['placement']
+                if current_release is None or current_release['reference'] != release['reference']:
+                    return blocked('The paired release reference changed at the motion stop')
+                step['_placement_pair'] = {'phase': 'landing_recovery'}
+            used = len(old_route.get('inserted_waypoints', []))
+            if not stopped_move['progressing'] and not old_route.get('endpoint_adjusted'):
+                previous_slack = step['_local_detour']['slack'] or {}
+                step['_local_detour']['stopped_position_slack_m'] = previous_slack.get('max_position_m', 0.)
+            step['_local_detour']['slack'] = None
+            step['_local_detour']['max_insertions'] = max(0, step['_local_detour']['max_insertions'] - used)
+            step['_stopped_move'] = stopped_move
+        pair = step.get('_placement_pair')
+        if pair and pair['phase'] == 'landing_recovery':
+            from .placement_pair import has_current_dual_depth
+            if not has_current_dual_depth(clearance, self.hub.robot.state()):
+                return blocked('Paired landing needs both actual depth views at entry')
+        if pair and pair['phase'] == 'landing' and pair['previous'].get('use_if_nominal_fails'):
+            nominal_step = {key: value for key, value in step.items() if key != '_placement_pair'}
+            try:
+                return self._compile_selection(nominal_step, selection, packet, stage_binding['cloud_views'][index],
+                    clearance, actual_description, folder, folder/'local_compile')
+            except BindingUnavailable as exc:
+                failure = getattr(exc, 'failure', {}) or {}
+                route = (getattr(exc, 'audit', None) or {}).get('local_transit_detour', {})
+                if (failure.get('failure_stage') != 'ik_path'
+                        and route.get('status') not in ('fixed_endpoint_overlap', 'no_supported_detour', 'ik_unavailable')):
+                    raise
+                (folder/'nominal_landing_failure.json').write_text(json.dumps(failure, indent=2))
+        if authored_step is not None:
+            # The first corrected waypoint has not moved the robot yet. A failed
+            # proposal can still use every option available to the authored move.
+            try:
+                return self._compile_selection(step, selection, packet, stage_binding['cloud_views'][index],
+                    clearance, actual_description, folder, folder/'local_compile')
+            except BindingUnavailable as exc:
+                failure = getattr(exc, 'failure', {})
+                if failure.get('failure_stage') not in ('ik_path', 'ik_endpoint', 'local_transit'):
+                    raise
+                (folder/'measured_height_rejection.json').write_text(json.dumps(failure, indent=2))
+                for name in ('local_compile.compiled.json', 'original_compiled_motion.json', 'compiled_motion.json'):
+                    artifact = folder/name
+                    if artifact.exists():
+                        artifact.rename(folder/('rejected_height_' + name))
+                step = authored_step
+                clearance.set_state(self.hub.robot.state())
+        return self._compile_selection(step,selection,packet,stage_binding['cloud_views'][index],clearance,
             actual_description,folder,folder/'local_compile')
-        return result
+
+    def stopped_placement_overlap(self, stage, index, clearance, placement):
+        from .placement_repair import _held_identity
+        from .placement_support_history import stopped_destination_overlap
+
+        provenance = placement.get('support_anchor_provenance')
+        step = stage['plan']['steps'][index]
+        target = step.get('reference_target_id')
+        if (not provenance or not target or target == step['target_id'] or not placement.get('reference')
+                or _held_identity(self.hub, step['target_id']) != placement['reference']):
+            return None
+        obj = next((o for o in self.handoff.get('objects', ()) if o['object_id'] == target), {})
+        if obj.get('shape_motion') != 'rigid' or len(obj.get('component_ids', ())) != 1:
+            return None
+        view = next((v for v in stage['cloud_views'][index] if v['view_id'] == provenance.get('cloud_view_id')), None)
+        if view is None:
+            return None
+        record = self.hub.journal.data.get('objects', {}).get(target, {})
+        since = record.get('invalidated_at_step') or 0
+        try:
+            return stopped_destination_overlap(clearance, self.hub.robot.state(), view, provenance, since_step=since)
+        except (KeyError, OSError, ValueError):
+            return None
 
     def check_actual_contact(self, stage, index, description, folder):
         """Fresh failure/outcome evidence uses the same gate as every route point."""
@@ -574,8 +1384,93 @@ class NumericalCompiler:
         folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
         packet=deepcopy(stage['frozen_packets'][index])
         packet['source_step']=description['source_step']
-        self._refresh_runtime(packet,{**stage['plan']['steps'][index],'primitive':'move'},description,folder)
+        clearance = self._refresh_runtime(packet,{**stage['plan']['steps'][index],'primitive':'move'},description,folder)
         self._check_contact_state(packet,stage['frozen_packets'],folder=folder)
+        if (packet.get('carried_observed_geometry', {}).get('visible_support') or {}).get('status') == 'supported':
+            return clearance
+        self._check_first_lift(stage, index, description, clearance, folder)
+
+    def _check_first_lift(self, stage, index, description, clearance, folder):
+        """Stop a grasp sketch if its first lift leaves the retained surface behind."""
+        from .grasp_contact import stationary_lift_evidence
+        from .perception import CAMERAS
+
+        steps = stage['plan']['steps']
+        receipts = stage.get('execution_receipts', [])
+        if clearance is None or index == 0 or not receipts or steps[index]['primitive'] != 'move':
+            return
+        prior, receipt = steps[index - 1], receipts[-1]
+        target = steps[index]['target_id']
+        if (prior['primitive'] != 'set_gripper' or prior.get('command') != 'close' or target is None
+                or prior['target_id'] != target or receipt.get('expanded_step_index') != index - 1
+                or receipt.get('completed') is not True):
+            return
+        selection = stage['selections'][index]
+        if (selection['anchor']['kind'] != 'current_eef' or selection['reference'] != 'eef'
+                or selection['offset_frame'] != 'world' or selection['orientation'] != 'preserve'
+                or selection['offset_m'][:2] != [0, 0] or selection['offset_m'][2] < .020
+                or any(item['object_id'] == target and item.get('shape_motion') == 'articulated'
+                       for item in self.handoff.get('objects', []))):
+            return
+        reference = getattr(self.hub, 'carried_surface_reference', None) or {}
+        depth = reference.get('suspended_depth_evidence') or {}
+        closed, lifted = receipt['result'], description['state']
+        epoch = self.hub.episode_state.data.get('grasp_epoch')
+        if (reference.get('object_id') != target or reference.get('validity') != 'suspended'
+                or reference.get('grasp_epoch') != epoch or reference.get('relation_revision') != 0
+                or reference.get('source_step') != receipt['source_step']
+                or depth.get('source_step') != lifted['step']
+                or {item['camera'] for item in depth.get('cameras', []) if item['source_step'] == lifted['step']}
+                    != set(CAMERAS)
+                or closed.get('step') != receipt['source_step']
+                or closed.get('gripper_command') != 1. or lifted.get('gripper_command') != 1.
+                or lifted['position'][2] - closed['position'][2] < .020):
+            return
+        before = self.hub.observations.get(receipt['observation_id'], {}).get('agentview')
+        after = self.hub.observations.get(description['observation_id'], {}).get('agentview')
+        if before is None or after is None:
+            return
+        evidence = stationary_lift_evidence(clearance, reference['local_xyz_m'], closed, lifted, before, after)
+        if evidence is None:
+            return
+        (folder/'grasp_followthrough.json').write_text(json.dumps(evidence, indent=2))
+        self.hub.emit({'event': 'grasp_followthrough_contradicted', 'target_id': target, **evidence})
+        reason = 'The gripper lifted, but the retained observed surface stayed at its pre-lift location'
+        failure = BindingUnavailable(reason)
+        failure.failure = {'failure_stage': 'grasp_followthrough', 'executed': True, 'error': reason,
+                           'target_id': target, 'stationary_surface_evidence': evidence}
+        raise failure
+
+    def configuration_close_evidence(self, entry, description, state):
+        """Recheck the immediate, targetless close from its saved before/after depth."""
+        from .grasp_contact import inspect_initial_contact
+        from .perception import CAMERAS
+
+        episode = self.hub.episode_state.data
+        last = episode.get('last_gripper_event') or {}
+        if (state['step'] != entry['closed_step'] or description['observation_id'] != entry['observation_id']
+                or entry['grasp_epoch'] != last.get('grasp_epoch')
+                or entry['before_state'].get('gripper_command') != -1.):
+            return None
+        observations = self.hub.observations
+        before = observations.get(entry['before_observation_id'], {})
+        after = observations.get(entry['observation_id'], {})
+        if (not all(camera in before and camera in after for camera in CAMERAS)
+                or any(before[c]['step'] != entry['before_state']['step'] or after[c]['step'] != state['step']
+                       for c in CAMERAS)):
+            return None
+        check = inspect_initial_contact(self.hub.executor.ik, entry['before_state'],
+            [before[c] for c in CAMERAS], state, [after[c] for c in CAMERAS])
+        if (check['status'] != 'contradicted'
+                or any(view['valid_probes'] == 0 for phase in ('before', 'after')
+                       for view in check[phase]['visibility_cameras'])):
+            return None
+        return {'source_step': state['step'], 'observation_id': entry['observation_id'],
+                'pre_close_observation_id': entry['before_observation_id'],
+                'pre_close_visible_free_fraction': check['before']['visible_free_fraction'],
+                'post_close_jaw_gap_m': check['after']['jaw_gap_m'],
+                'scope': 'Observed pad region of the immediately preceding configuration close.',
+                'holding_certified': False}
 
     def check_initial_grasp_contact(self, target_id, before, after, folder):
         """Local close evidence is independent of whole-object carry registration."""
@@ -722,7 +1617,9 @@ def execute_sketch(hub, grounder, plan, index, *, frozen_binding):
             receipt = {'subtask':plan['subtask'], 'steps':outputs, 'commands_completed':False,
                 'failed_step':step, 'binding_failure':str(exc),
                 'failed_step_index':number,'failed_location':location,'recovery':getattr(exc,'recovery',[]),
-                'source_step':hub.robot.steps, 'remaining_suffix_executed':False}
+                'source_step':hub.robot.steps, 'remaining_suffix_executed':False,
+                **({'effect_authorizations':list(stage_binding['_effect_authorizations'].values())}
+                   if stage_binding.get('_effect_authorizations')else{})}
             hub.emit({'event':'sketch_grounding_unavailable', 'subtask':index, 'receipt':receipt})
             return receipt
         output=outcome['output']
@@ -740,12 +1637,22 @@ def execute_sketch(hub, grounder, plan, index, *, frozen_binding):
             return {'subtask':plan['subtask'],'steps':outputs,'commands_completed':False,
                 'episode_ended':True,'source_step':actual['source_step'],
                 'observation_id':actual['observation_id'],'remaining_suffix_executed':False}
-        if output.get('converged') is False or outcome.get('failure'):
+        from .linear_push import motion_failed
+        if motion_failed(output) or outcome.get('failure'):
             actual,pictures=hub.observe()
             receipt={'primitive':executed_primitive,'parameters':params,'result':output,
                 'expanded_step_index':number,'location':location,'intent':step.get('intent'),
                 'source_step':actual['source_step'],'observation_id':actual['observation_id'],
                 'recovery':outcome['recovery'],'recovery_failure':outcome.get('failure')}
+            from .effect_acceptance import review_failed_move
+            effect=review_failed_move(hub,grounder,stage_binding,outputs,number,receipt,folder)
+            if effect is not None:
+                receipt['semantic_effect_acceptance']=effect
+                outputs.append(receipt)
+                grounder.record_execution(receipt)
+                hub.emit({'event':'bound_step_effect_authorized','subtask':index,'index':number,**receipt})
+                number=effect['original_suffix_start']
+                continue
             outputs.append(receipt)
             grounder.record_execution(receipt)
             hub.emit({'event':'bound_step_execution_failed','subtask':index,'index':number,**receipt})
@@ -753,7 +1660,11 @@ def execute_sketch(hub, grounder, plan, index, *, frozen_binding):
                 'failure':'Local recovery failed; suffix not executed' if outcome.get('failure') else 'Motion did not converge; suffix not executed',
                 'remaining_suffix_executed':False,
                 'failed_step_index':number,'failed_location':location,'recovery':outcome['recovery'],
-                'source_step':actual['source_step'],'observation_id':actual['observation_id']}
+                'source_step':actual['source_step'],'observation_id':actual['observation_id'],
+                **({'effect_authorizations':list(stage_binding['_effect_authorizations'].values())}
+                   if stage_binding.get('_effect_authorizations')else{})}
+        stage_binding.pop('_neutral_open_reference', None)
+        stage_binding.pop('_configuration_close_entry', None)
         if step['primitive'] in ('release','set_gripper'):
             if hasattr(hub,'single_last_motion_failure'):
                 hub.single_last_motion_failure=None
@@ -761,6 +1672,11 @@ def execute_sketch(hub, grounder, plan, index, *, frozen_binding):
             reference=getattr(hub,'carried_surface_reference',None) or {}
             former_carried=getattr(hub,'carried_target_id',None) or reference.get('object_id')
             location_uncertain={former_carried}-{None}
+            if former_carried is not None and step['primitive'] == 'set_gripper' and (
+                    step['target_id'] is None and step.get('command') == 'open'):
+                stage_binding['_neutral_open_reference'] = {'owner': former_carried,
+                    'before_observation_id': description['observation_id'], 'before_state': description['state'],
+                    'source_step': hub.robot.steps}
             if (step['target_id'] is not None and
                     (step['primitive']=='release' or step.get('command')=='close')):
                 location_uncertain.add(step['target_id'])
@@ -770,6 +1686,16 @@ def execute_sketch(hub, grounder, plan, index, *, frozen_binding):
             if state is not None:
                 state.record_gripper_event(hub.robot.steps, step.get('command','open'), step['target_id'])
                 state.retire_route_failure(hub.robot.steps,'Actual gripper event changed the contact reference')
+                next_step = stage_binding['plan']['steps'][number + 1:number + 2]
+                if (step['primitive'] == 'set_gripper' and step['target_id'] is None
+                        and step.get('command') == 'close' and former_carried is None
+                        and next_step and next_step[0]['primitive'] == 'move'
+                        and next_step[0].get('allow_local_detour') is True
+                        and getattr(hub, 'local_transit_detours', False)):
+                    stage_binding['_configuration_close_entry'] = {
+                        'before_observation_id': description['observation_id'],
+                        'before_state': deepcopy(description['state']), 'closed_step': hub.robot.steps,
+                        'next_index': number + 1, 'grasp_epoch': state.data['grasp_epoch']}
             for identity in {former_carried, reference.get('object_id'), step['target_id']}:
                 if identity:
                     invalidate_carried_dimensions(hub.run,identity,hub.robot.steps,
@@ -793,6 +1719,10 @@ def execute_sketch(hub, grounder, plan, index, *, frozen_binding):
                 'geometry_binding':deepcopy(next((item.get('geometry_binding',{}) for item in grounder.handoff.get('objects',[])
                     if item['object_id']==step['target_id']),{}))}
         actual, pictures = hub.observe()
+        if '_neutral_open_reference' in stage_binding:
+            stage_binding['_neutral_open_reference']['observation_id'] = actual['observation_id']
+        if '_configuration_close_entry' in stage_binding:
+            stage_binding['_configuration_close_entry']['observation_id'] = actual['observation_id']
         if (step['primitive']=='move' and getattr(hub,'last_contact_binding',None)
                 and hub.last_contact_binding.get('audit') is audit):
             hub.last_contact_binding['observed_source'] = {
@@ -832,4 +1762,6 @@ def execute_sketch(hub, grounder, plan, index, *, frozen_binding):
                 'observation_id': actual['observation_id']}
         number+=1
     return {'subtask': plan['subtask'], 'steps': outputs, 'commands_completed': True,
-            'source_step': actual['source_step'], 'observation_id': actual['observation_id']}
+            'source_step': actual['source_step'], 'observation_id': actual['observation_id'],
+            **({'effect_authorizations':list(stage_binding['_effect_authorizations'].values())}
+               if stage_binding.get('_effect_authorizations') else {})}

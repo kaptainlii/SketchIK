@@ -88,7 +88,7 @@ def pad_reference_geometry(geometry):
             raise ValueError('Robot envelope must contain finite min/max XYZ')
         return (value-midpoint).tolist()
     palm = shifted((geometry.get('palm_and_fixed_hand') or {}).get('bounds_in_eef_tool_m'))
-    return {'source_step': geometry['source_step'], 'unit': 'm',
+    result = {'source_step': geometry['source_step'], 'unit': 'm',
         'origin': 'pad_midpoint', 'axes': geometry['axis_meaning'],
         'current_inner_jaw_gap_m': geometry.get('current_inner_jaw_gap_m'),
         'hand_bounds_relative_pad_midpoint_tool_m': shifted(geometry.get('hand_bounds_in_eef_tool_m')),
@@ -105,6 +105,12 @@ def pad_reference_geometry(geometry):
         'scope': 'Current robot envelope about pad_midpoint, not solid occupancy or a collision check. '
             'Positive tool Z points from palm toward fingertips. Program converts the chosen reference '
             'to EEF at the requested orientation; do not add that compensation to offset_m.'}
+    wrist = geometry.get('rigid_wrist_link')
+    if wrist:
+        result['rigid_wrist_link'] = {'body': wrist['body'],
+            'bounds_relative_pad_midpoint_tool_m': shifted(wrist['bounds_in_eef_tool_m']),
+            'scope': 'This link follows the tool frame; upstream links depend on actual arm joints.'}
+    return result
 
 
 def hand_bounds_in_eef(ik, origin, rotation) -> list[list[float]] | None:
@@ -288,6 +294,18 @@ def gripper_geometry_in_eef(ik, origin, rotation, state):
         'fingers': fingers,
         'finger_joint_positions_rad_or_m': state['finger_joint_positions'],
         'meaning': 'Robot mechanical envelope at this opening; not object dimensions, a grasp proposal or collision-free certification. EEF is not the fingertip or object centre.'}
+    # A site fixed downstream of the last arm joint moves rigidly with
+    # that joint's body. Keep its envelope separate from the gripper.
+    wrist = int(model.site_bodyid[ik.site_id])
+    while wrist and not model.body_jntnum[wrist]:
+        wrist = int(model.body_parentid[wrist])
+    if wrist and model.body_jntnum[wrist] == 1:
+        joint = int(model.body_jntadr[wrist])
+        if model.jnt_qposadr[joint] == ik.q_index[-1]:
+            geoms = [i for i in collisions if model.geom_bodyid[i] == wrist]
+            wrist_bounds = _geometry_bounds_in_eef(ik, origin, rotation, geoms)
+            if wrist_bounds is not None:
+                result['rigid_wrist_link'] = {'body': model.body(wrist).name, **metrics(wrist_bounds)}
     if len(pads) == 2:
         centres = np.asarray([data.geom_xpos[i] for i in pads])
         local = (centres - origin) @ rotation

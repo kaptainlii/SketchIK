@@ -8,6 +8,7 @@ import time
 from itertools import product
 
 import numpy as np
+from scipy.ndimage import minimum_filter
 from scipy.spatial.transform import Rotation
 
 from .program_scan import look_at,unit,diverse_view_order
@@ -24,7 +25,7 @@ def voxel_points(points,size=.006):
     return points[indices]
 
 
-def projection_quality(points,scene,camera,K,width=1024,height=1024):
+def projection_quality(points,scene,camera,K,width=1024,height=1024,*,interior_probes=None,entrance_probes=None):
     """Known-surface z-buffer quality, without claiming unknown occluders free."""
     def project(xyz):
         local=(xyz-camera[:3,3])@camera[:3,:3]
@@ -41,9 +42,32 @@ def projection_quality(points,scene,camera,K,width=1024,height=1024):
     cells=len(np.unique(selected,axis=0)) if len(selected) else 0
     short=float(np.ptp(selected,axis=0).min()*4) if len(selected)>1 else 0.
     quality=min(1.,cells/200)*min(1.,short/80)
-    return {'quality':float(quality),'visible_cells':cells,'projected_short_edge_px':short,
+    evidence = {'quality':float(quality),'visible_cells':cells,'projected_short_edge_px':short,
         'visible_fraction':float(visible.mean()) if len(visible) else 0.,
         'unknown_occluders_certified':False}
+    if interior_probes is not None:
+        # Count only recesses backed by the bound components' observed
+        # surfaces. Empty depth and unrelated background are inconclusive.
+        target = np.full_like(zbuffer, np.inf)
+        np.minimum.at(target, (uv[valid, 1], uv[valid, 0]), depth[valid])
+        depth, uv, valid = project(interior_probes)
+        near = minimum_filter(zbuffer, size=3, mode='constant', cval=np.inf)
+        cells_xy = (uv[valid, 1], uv[valid, 0])
+        observed = zbuffer[cells_xy]
+        supported = (np.isfinite(observed)
+            & (target[cells_xy] <= observed + .012)
+            & (observed <= target[cells_xy] + .012)
+            & (near[cells_xy] > depth[valid] + .025))
+        evidence['observed_recess_ray_fraction'] = float(supported.sum() / len(interior_probes))
+    if entrance_probes is not None:
+        depth, uv, valid = project(entrance_probes)
+        cells_xy = (uv[valid, 1], uv[valid, 0])
+        # Unknown space behind a real labelled rim permits exploration.
+        # Observed foreground before the aperture rejects those rays.
+        near = minimum_filter(zbuffer, size=3, mode='constant', cval=np.inf)
+        evidence['unobstructed_entrance_ray_fraction'] = float(
+            (near[cells_xy] >= depth[valid]-.012).sum() / len(entrance_probes))
+    return evidence
 
 
 def interior_patches(components):
@@ -66,9 +90,11 @@ def interior_patches(components):
     return distinct[:3]
 
 
-def measured_patch_quality(components,observation_id=None):
-    if observation_id is not None:
-        components=[{**v,'patches':[p for p in v['patches'] if p['observation_id']==observation_id]} for v in components]
+def measured_patch_quality(components,observation_id=None,*,camera=None):
+    if observation_id is not None or camera is not None:
+        components = [{**v, 'patches': [p for p in v['patches']
+            if (observation_id is None or p['observation_id'] == observation_id)
+            and (camera is None or p['camera'] == camera)]} for v in components]
     patches=interior_patches(components)
     def score(patch):
         x0,y0,x1,y1=patch['bounds_xyxy']
@@ -76,7 +102,7 @@ def measured_patch_quality(components,observation_id=None):
     return max((score(patch) for patch in patches),default=0.)
 
 
-def proposal_views(state,wrist,components,need,scene,previous=(),*,hand_bounds):
+def proposal_views(state,wrist,components,need,scene,previous=(),*,hand_bounds,opening=None):
     if wrist['step']!=state['step']:raise ValueError('Camera and state must share a refreshed physical step')
     chunks=[]
     for component in components:
@@ -91,6 +117,13 @@ def proposal_views(state,wrist,components,need,scene,previous=(),*,hand_bounds):
             np.linalg.norm(points[:,:2]-aim[:2],axis=1)<max(.04,np.linalg.norm(patch['observed_span_xyz_m'][:2])))
         if selected.sum()<12:continue
         aims.append((aim,points[selected],patch['candidate_id']))
+    entrance_probes = None
+    if opening:
+        centre = np.asarray(opening['anchor_world_m'])
+        outward = np.asarray(opening['proposed_surface_normal_world'])
+        rim = np.asarray(opening['rim_world_xyz_m'])
+        entrance_probes = np.vstack([centre, centre + .35 * (rim-centre)])
+        aims = [(centre, points, None), *aims]
     if not aims:
         for fraction in ([.3,.55] if need=='interior_support' else [.5]):
             aim=(low+high)/2;aim[2]=low[2]+fraction*(high[2]-low[2])
@@ -107,14 +140,23 @@ def proposal_views(state,wrist,components,need,scene,previous=(),*,hand_bounds):
     K=np.asarray(wrist['K']);height,width=np.asarray(wrist['depth_m']).squeeze().shape
     half_fov=min(np.arctan(width/(2*K[0,0])),np.arctan(height/(2*K[1,1])))
     result=[]
-    for aim_index,(aim,reference,patch_id) in enumerate(aims):
+    for aim,reference,patch_id in aims:
         radius=max(.02,float(np.linalg.norm(np.ptp(reference,axis=0))/2))
         nominal=float(np.clip(radius/(.8*np.tan(half_fov)),.25,.6))
+        # A lower patch can seed one exploratory shot. Retrying from a new
+        # bearing needs direct geometric evidence of a look into the volume.
+        # These probes rank cameras and never become manipulation anchors.
+        probes = None
+        if need == 'interior_support' and (patch_id is None or previous):
+            offsets = np.asarray(list(product((-.15, 0., .15), repeat=3)))
+            probes = aim + offsets * (high - low)
         for direction in range(8):
             azimuth=direction*np.pi/4
-            for elevation_deg in (15,30,45):
+            for elevation_deg in ((0,15,30,45) if need == 'interior_support' else (15,30,45)):
                 elevation=np.deg2rad(elevation_deg)
                 bearing=np.array([np.cos(azimuth)*np.cos(elevation),np.sin(azimuth)*np.cos(elevation),np.sin(elevation)])
+                if opening and bearing @ outward < .35:
+                    continue
                 # A small floor patch sets the image scale, not how close the
                 # hand may sit to the rest of its container. Construct the eye
                 # outside the complete target's view-facing extent, including
@@ -130,7 +172,8 @@ def proposal_views(state,wrist,components,need,scene,previous=(),*,hand_bounds):
                     # made each new view inherit arbitrary hand roll.
                     image_right=np.cross(unit(aim-eye),[0.,0.,1.])
                     camera=look_at(eye,aim,image_right);desired=camera@mount
-                    measurement=projection_quality(reference,scene,camera,K,width,height)
+                    measurement=projection_quality(reference,scene,camera,K,width,height,
+                        interior_probes=probes, entrance_probes=entrance_probes)
                     if measurement['visible_cells']<12:continue
                     novelty=min((np.arccos(np.clip(np.dot(bearing,unit(np.asarray(v['camera_position_m'])-aim)),-1,1))
                         for v in previous),default=np.pi/2)
@@ -138,19 +181,48 @@ def proposal_views(state,wrist,components,need,scene,previous=(),*,hand_bounds):
                             v.get('predicted_quality',0.) for v in previous):continue
                     travel=np.linalg.norm(desired[:3,3]-np.asarray(state['position']))
                     score=2*measurement['quality']+.4*min(novelty,np.pi/2)-.8*travel+np.sin(elevation)
+                    # A supported look into the volume matters more than
+                    # covering the exterior when a cavity view is requested.
+                    recess = measurement.get('observed_recess_ray_fraction', 0.)
+                    entry = measurement.get('unobstructed_entrance_ray_fraction', 0.)
+                    lower_visible = not previous and patch_id is not None and measurement['quality'] >= .25
+                    supported_recess = recess >= .15 if previous else recess > 0.
+                    interior_grade = (2 if (supported_recess or lower_visible) and (not opening or entry >= .25)
+                        else 1 if entry >= .25 else 0)
+                    score += 4*recess
                     result.append({'position':desired[:3,3].tolist(),
                         'quaternion_xyzw':Rotation.from_matrix(desired[:3,:3]).as_quat().tolist(),
                         'camera_position_m':eye.tolist(),'world_from_camera':camera.tolist(),
                         'look_at_world_m':aim.tolist(),'patch_candidate_id':patch_id,'score':float(score),
                         'bearing_family':direction,'predicted_quality':measurement['quality'],
                         'predicted_evidence':measurement,'bearing_novelty_rad':float(novelty),
+                        'interior_evidence_grade':interior_grade,
                         'framing_distance_m':float(distance),
                         'hand_forward_from_camera_m':forward_reach,
                         'target_front_from_aim_m':target_front,
                         'hand_target_projection_gap_m':float(distance-forward_reach-target_front),
                         'standoff_scope':'Complete observed target and current hand envelope along viewing axis; other obstacles and paths not certified',
                         'semantic_surface_status':'unconfirmed','collision_checked':False})
-    return diverse_view_order(result)
+    if need != 'interior_support':
+        return diverse_view_order(result)
+    return [candidate for grade in (2, 1, 0)
+        for candidate in diverse_view_order(v for v in result if v['interior_evidence_grade'] == grade)]
+
+
+def labelled_opening(hub, handoff, goal):
+    from .perception import saved_frame
+    from .program_scan import describe_opening
+    references = [ref for item in handoff['objects'] if item['object_id'] in goal['object_ids']
+        for ref in item.get('evidence', []) if ref.get('surface_role') == 'opening' and ref.get('rim_pixels_xy')]
+    if not references or any(ref != references[0] for ref in references[1:]):
+        return None
+    ref = references[0]
+    frame = saved_frame(hub.run, ref['observation_id'], ref['camera'])
+    try:
+        opening, _ = describe_opening(frame, ref['bounds_xyxy'], ref['rim_pixels_xy'])
+    except ValueError:
+        return None
+    return opening if opening['rim_plane_max_residual_m'] <= .008 else None
 
 
 def camera_route(hub,clearance,state,pose,transit_height):
@@ -181,7 +253,8 @@ def camera_route(hub,clearance,state,pose,transit_height):
         'continuous_collision_certified':False}
 
 
-def run_guided_observation(hub,catalog,handoff,*,max_views=4,max_views_per_need=2,max_ik_candidates=8):
+def run_guided_observation(hub,catalog,handoff,*,max_views=4,max_views_per_need=2,max_ik_candidates=8,
+                           reserve_agent_view=False):
     from .observed_clearance import ObservedClearance
     if min(max_views,max_views_per_need,max_ik_candidates)<1:raise ValueError('Positive acquisition budgets required')
     started=time.perf_counter();initial_step=hub.robot.steps
@@ -201,6 +274,7 @@ def run_guided_observation(hub,catalog,handoff,*,max_views=4,max_views_per_need=
         goal['requested']|=bool(missing)
         if any(v in missing for v in ('interior_support','opening')):goal['need']='interior_support'
     goals=sorted(grouped.values(),key=lambda goal:goal['need']!='interior_support')
+    automatic_limit = max_views - int(reserve_agent_view and any(goal['requested'] for goal in goals))
     def save():
         summary.update(source_step=hub.robot.steps,robot_actions=hub.robot.steps-initial_step,
             wall_s=time.perf_counter()-started)
@@ -215,9 +289,10 @@ def run_guided_observation(hub,catalog,handoff,*,max_views=4,max_views_per_need=
         # Internal needs get a focused batch; a horizontal candidate alone is
         # never declared semantically fulfilled.
         if not goal['requested']:continue
+        opening = labelled_opening(hub, handoff, goal) if goal['need'] == 'interior_support' else None
         prior_views=[]
         for shot in range(max_views_per_need):
-            if summary['captured_views']>=max_views:
+            if summary['captured_views']>=automatic_limit:
                 record['acquisition_status']='budget_exhausted';break
             state=hub.robot.state();wrist=hub.robot.camera('robot0_eye_in_hand')
             clearance=ObservedClearance(hub.executor.ik)
@@ -227,9 +302,16 @@ def run_guided_observation(hub,catalog,handoff,*,max_views=4,max_views_per_need=
             bounds=hand_bounds_in_eef(hub.executor.ik,origin,rotation)
             if bounds is None:raise ValueError('Complete robot hand geometry unavailable for complementary observation')
             before_quality=measured_patch_quality(components)
-            candidates=proposal_views(state,wrist,components,goal['need'],scene,prior_views,hand_bounds=bounds)
+            candidates=proposal_views(state,wrist,components,goal['need'],scene,prior_views,
+                hand_bounds=bounds,opening=opening)
             view={'source_step':state['step'],'candidate_count':len(candidates),'checks':[]}
             record['views'].append(view);selected=None;route=None
+            if goal['need'] == 'interior_support':
+                candidates = [candidate for candidate in candidates if candidate['interior_evidence_grade'] > 0]
+                view['eligible_interior_candidates'] = len(candidates)
+                if not candidates:
+                    record['acquisition_status'] = 'needs_agent_observation_reference'
+                    break
             for index,candidate in enumerate(candidates[:max_ik_candidates]):
                 begin=time.perf_counter()
                 try:
@@ -237,6 +319,7 @@ def run_guided_observation(hub,catalog,handoff,*,max_views=4,max_views_per_need=
                     # only the target. This does not certify hidden clearance.
                     height=max(c['observed_bounds_world_m'][1][2] for c in catalog['components'].values())+.15
                     route=camera_route(hub,clearance,state,candidate,height)
+                    prepared = hub.executor.prepare_motion(route['waypoints'], position_tolerance_m=.012)
                     view['checks'].append({'candidate_index':index,'path_ik_passed':True,
                         'wall_s':time.perf_counter()-begin});selected=candidate;break
                 except (ValueError,RuntimeError) as exc:
@@ -250,33 +333,42 @@ def run_guided_observation(hub,catalog,handoff,*,max_views=4,max_views_per_need=
                 'need':goal['need'],'candidate':selected})
             # Camera placement need not reach manipulation precision. RGB-D
             # calibration below always comes from the actual synchronized pose.
-            if len(route['waypoints'])==1:
-                motion=hub.executor.move(**route['waypoints'][0],position_tolerance_m=.012)
-            else:
-                motion=hub.executor.move_waypoints(route['waypoints'],position_tolerance_m=.012)
+            view['compiled_motion_id'] = prepared['artifact_id']
+            motion=hub.executor.execute_prepared_motion(prepared)
             view['motion']=public(motion)
             actual,parts=hub.observe_scene();pictures.extend(parts)
-            identity=actual['observation_id'];summary['observation_ids'].append(identity);summary['captured_views']+=1
+            identity=actual['observation_id']
             view.update(observation_id=identity,motion_converged=bool(motion['converged']))
             if not motion['converged']:
                 record['acquisition_status']='motion_failed';summary['status']='stopped_after_motion_failure';save()
                 return summary,pictures
+            summary['observation_ids'].append(identity);summary['captured_views']+=1
             added,_=refresh_component_evidence(hub,catalog,goal['component_ids'],identity,clearance)
             scene=voxel_points(np.concatenate([scene,added]))
             previous.append(selected);prior_views.append(selected)
             fresh_patches=[p for c in components for p in c['patches'] if p['observation_id']==identity]
             after_quality=measured_patch_quality(components,identity)
+            wrist_quality = measured_patch_quality(components, identity, camera='robot0_eye_in_hand')
             new_voxels=sum(c.get('last_new_voxels',0) for c in components)
             old_voxels=sum(c.get('last_old_voxels',0) for c in components)
             view.update(new_observed_voxels=new_voxels,old_observed_voxels=old_voxels,
                 actual_horizontal_candidates=len(fresh_patches),
                 before_measured_patch_quality=before_quality,actual_measured_patch_quality=after_quality,
+                actual_wrist_patch_quality=wrist_quality,
                 semantic_surface_status='A review required')
-            gain=new_voxels>=max(24,.05*old_voxels) or after_quality>max(.1,1.2*before_quality)
+            previous_wrist = record.get('preferred_interior_wrist', {})
+            if (goal['need'] == 'interior_support' and wrist_quality >= .5
+                    and wrist_quality > previous_wrist.get('measured_patch_quality', 0.)):
+                record['preferred_interior_wrist'] = {'observation_id': identity,
+                    'measured_patch_quality': wrist_quality}
+            gain = (wrist_quality > max(.1,1.2*before_quality) if goal['need']=='interior_support'
+                else new_voxels>=max(24,.05*old_voxels) or after_quality>max(.1,1.2*before_quality))
             record['acquisition_status']='improved_ready_for_review' if gain else 'no_gain_ready_for_review'
             save();hub.emit({'event':'guided_observation_view_finished','object_ids':goal['object_ids'],**view})
             # Acquisition thresholds only stop redundant camera motions. They
             # do not certify any semantic surface or trigger manipulation.
-            if after_quality>=.5 or not gain:break
+            stop_quality = wrist_quality if goal['need'] == 'interior_support' else after_quality
+            if stop_quality >= .5 or not gain:
+                break
     save();hub.emit({'event':'guided_observation_finished',**public(summary)})
     return summary,pictures

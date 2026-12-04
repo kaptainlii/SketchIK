@@ -20,18 +20,20 @@ from .request_cancellation import RequestCancellation, RequestCancelled
 
 def draft_tool(batch):
     text = {'type': 'string', 'minLength': 1}
+    notes = {'anyOf': [text, {'type': 'array', 'minItems': 1, 'items': text}]}
     schema = obj({'status': {'enum': ['ready', 'finish_review']}, 'reason': text,
-        'preconditions': text, 'intent': text, 'actions': deepcopy(batch['properties']['actions'])},
-        ['status', 'reason'])
+        'preconditions': notes, 'intent': text, 'actions': deepcopy(batch['properties']['actions'])},
+        ['status'])
     schema['allOf'] = [{'if': {'properties': {'status': {'const': 'ready'}}},
-        'then': {'required': ['preconditions', 'intent', 'actions']},
+        'then': {'required': ['intent', 'actions']},
         'else': {'not': {'anyOf': [{'required': [key]} for key in ('preconditions', 'intent', 'actions')]}}}]
     return {'type': 'function', 'function': {'name': 'draft_next_sketch',
         'description': 'Save the complete next-subtask sketch using existing geometry; normal completed execution '
-            'continues it directly, including gripper and articulated actions. Preconditions are planning notes, '
-            'not an extra approval gate. Future outcomes remain unknown. Only when the executing sketch is '
-            'expected to finish the entire task, use finish_review to request normal tools on the actual outcome '
-            'for finish or repair. This is not defer or a success declaration; do not invent wait actions. '
+            'continues it directly, including gripper and articulated actions. Reason and preconditions are optional. '
+            'Preconditions are planning notes in a string or a list of strings and never gate dispatch. '
+            'Future outcomes remain unknown. Use finish_review only when the executing sketch is expected '
+            'to complete the whole task. The next turn reviews the actual result. '
+            'Report no outcome in this proposal and do not invent wait actions. '
             'No robot or file tools execute in this phase.', 'parameters': schema}}
 
 
@@ -68,6 +70,8 @@ def parse_draft(response, tool, source_step, batch, *, preparation_snapshot=None
             raise ValueError('Draft phase permits one draft_next_sketch only; no tools dispatched')
         value = json.loads(calls[0]['function']['arguments'])
     else:
+        if response.get('native_tools_only'):
+            raise ValueError('Draft requires a native draft_next_sketch call')
         value = json.loads(message.get('content') or '')
     Draft202012Validator(tool['function']['parameters']).validate(value)
     frozen = {**value, 'prepared_from_step': source_step, 'after_batch': batch}
@@ -109,8 +113,9 @@ def check_continuation(candidate, current, receipt, *, batch, snapshot, episode,
         isinstance(before.get('source_step'), int) and
         before['source_step'] <= step == receipt.get('source_step') == snapshot['source_step'],
         source_step=step, batch=batch)
+    from .effect_acceptance import unresolved_motion_failure
     add('execution', receipt.get('commands_completed') is True and
-        not any(item.get('result', {}).get('converged') is False for item in receipt.get('steps', [])))
+        not any(unresolved_motion_failure(item,receipt) for item in receipt.get('steps', [])))
     add('contact_warning', not (current.get('contact_warning') or episode.get('contact_warning') or
         episode.get('carry_premise') == 'invalidated_by_contact_change'))
     held = current.get('geometry', {}).get('carried_observed_geometry') or {}
@@ -268,9 +273,9 @@ def execute_overlapped(hub, client, messages, tool, call, submission, batch, exe
             '沿用move/rotate/set_gripper/wait参数表达式，相对EEF仍到真实路点入口绑定。'
             '不填写未来held/changed/source_step；移动后会过期的世界像素不能假设仍有效。'
             '当前段正常结束就直接执行保存的下一段，包括抓放、夹爪和活动结构；不另发确认请求。'
-            'preconditions是规划依据，不触发额外复核；语义结果仍未认证，实际失败和所用坐标失效会停下。'
-            '仅当正在执行的草图预计完成整个任务时，用finish_review请求段末实际反馈后的正常finish或恢复；'
-            '它不是未来成功声明，也不能用来泛化defer。不要为了提前规划或终态检查编造wait。'
+            'preconditions可省略，需要记规划依据时写一段文字或文字列表；实际失败和所用坐标失效仍会停下。'
+            '只有预计正在执行的草图会完成整个任务时，才用finish_review把下一轮留给实际结果复核；'
+            '此时只提交状态，不填任务完成判断。不要为了提前规划或终态检查编造wait。'
             '缺少支持的未来条件保持为前提，不编造观测或坐标。此阶段只保存草图，不执行工具或动作。'
             '执行失败时立即作废本次候选并取消仍在生成的请求，再按实际停止状态画恢复段；'
             '旧候选只作意图参考，不能复用失效坐标。恢复段执行时同样提前准备后续段。'}, ensure_ascii=False)})
@@ -282,12 +287,16 @@ def execute_overlapped(hub, client, messages, tool, call, submission, batch, exe
     folder.mkdir(parents=True, exist_ok=True)
     request = OverlapRequest(client, messages, tool, folder)
     hub.emit({'event': 'async_draft_started', 'turn': turn, 'source_step': source_step, 'executing_batch': batch})
-    with request.during_execution(hub.robot):
-        receipt = execute()
-        if not receipt.get('commands_completed'):
-            request.cancel('execution_failed')
-            hub.emit({'event': 'async_draft_cancel_requested', 'turn': turn,
-                'executing_batch': batch, 'source_step': hub.robot.steps})
+    hub.active_overlap_request=request
+    try:
+        with request.during_execution(hub.robot):
+            receipt = execute()
+            if not receipt.get('commands_completed'):
+                request.cancel('execution_failed')
+                hub.emit({'event': 'async_draft_cancel_requested', 'turn': turn,
+                    'executing_batch': batch, 'source_step': hub.robot.steps})
+    finally:
+        del hub.active_overlap_request
     candidate = None
     result = {'executed': False, 'robot_actions': 0}
     if request.error is None:
